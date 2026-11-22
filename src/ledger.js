@@ -33,7 +33,7 @@ const LEDGER_FIELDS = [
   [26, 'dcancel', '註銷擬辦日', 'DATE'],
   [27, 'idoc_seq', '函證批號', 'CHAR(12)'],
   [28, 'idoc', '函證編號', 'CHAR(12)'],
-  [29, 'fpay_cond', '付款狀況', 'CHAR(1)', { 1: '現金', 2: '開票', 3: '匯款' }],
+  [29, 'fpay_cond', '付款狀況', 'CHAR(1)', { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' }],
   [30, 'iaccount', '付款帳號', 'CHAR(14)'],
   [31, 'iperiod', '保期', 'CHAR(3)'],
   [32, 'ipd_type', '保期別', 'CHAR(1)'],
@@ -53,6 +53,9 @@ const LEDGER_FIELDS = [
   [46, 'sys_source', '系統來源代號', 'CHAR(10)'],
   [47, 'ibank', '匯款銀行代號', 'CHAR(8)'],
   [48, 'irelative', '車險關連保單號', 'CHAR(20)'],
+  // 以下為系統擴充欄位（規格外）：收費沖銷傳票
+  [49, 'ircv_acc', '收費製票號碼', 'CHAR(12)'],
+  [50, 'drcv_acc', '收費製票日期', 'DATE'],
 ].map(([seq, name, label, type, codes]) => ({ seq, name, label, type, codes: codes || null }));
 
 function colSql(f) {
@@ -160,6 +163,7 @@ function buildExternalLedger(item, policyNo, day, info) {
     fcommit: 'N',
     frcvpay: info.paid ? 'P' : 'N',          // 網投已線上繳費 → P 已收費
     dpay: info.paid ? day : null,
+    fpay_cond: info.paid ? info.payCond || '' : '',  // 付款狀況；收費單號 ipay 由出單交易統一給號
     insure_type: EXT_KINDS[item.kind].insure_type,
     puredplyend: day,
     mprem_nt: premium,

@@ -293,6 +293,7 @@ async function issueExternal({ source, extRef, items }, build) {
   if (!usingDb()) {
     mem.extIssue = mem.extIssue || new Map();
     const day = taipeiToday();
+    let memReceipt = null;
     const policies = items.map((it) => {
       const key = `${source}|${extRef}|${it.kind}`;
       if (mem.extIssue.has(key)) return { kind: it.kind, policyNo: mem.extIssue.get(key), existed: true };
@@ -300,6 +301,7 @@ async function issueExternal({ source, extRef, items }, build) {
       const row = { id: mem.ledger.length + 1, created_at: new Date().toISOString() };
       for (const f of L.LEDGER_FIELDS) row[f.name] = f.type === 'DATE' ? null : /^(DECIMAL|INTEGER|SMALLINT)/.test(f.type) ? 0 : '';
       Object.assign(row, build(it, policyNo, day));
+      if (row.frcvpay === 'P') row.ipay = memReceipt = memReceipt || L.policyNoOf(day, memNextSeq('R', day), 'R');
       mem.ledger.push(row);
       mem.extIssue.set(key, policyNo);
       return { kind: it.kind, policyNo, existed: false };
@@ -314,12 +316,14 @@ async function issueExternal({ source, extRef, items }, build) {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${source}|${extRef}`]);
     const { rows: [d] } = await client.query(`SELECT to_char((now() AT TIME ZONE 'Asia/Taipei')::date, 'YYYY-MM-DD') AS day`);
     const policies = [];
+    let receiptNo = null; // 同一次網投繳費（強制＋任意）共用一張收費單號
     for (const it of items) {
       const { rows: [ex] } = await client.query(
         'SELECT ipolicy1 FROM ext_policy_issue WHERE source = $1 AND ext_ref = $2 AND kind = $3', [source, extRef, it.kind]);
       if (ex) { policies.push({ kind: it.kind, policyNo: ex.ipolicy1, existed: true }); continue; }
       const policyNo = await nextPolicyNo(client, it.kind, d.day);
       const rec = build(it, policyNo, d.day);
+      if (rec.frcvpay === 'P') rec.ipay = receiptNo = receiptNo || await nextPolicyNo(client, 'R', d.day);
       const cols = Object.keys(rec);
       await client.query(
         `INSERT INTO ao_plyedr_prem (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')})`,
@@ -432,7 +436,7 @@ async function pendingForVoucher(client, from, to) {
       receiptRows: mem.ledger.filter((r) => r.ftype === 'P' && r.frcvpay === 'P' && inRange(r.dpay) && !done.has(`${r.id}|RECEIPT`)),
     };
   }
-  const cols = 'a.id, a.ipolicy1, a.nassured, a.insure_type, a.mprem, a.mprem_nt, a.dplyend, a.dpay, a.frcvpay';
+  const cols = 'a.id, a.ipolicy1, a.nassured, a.insure_type, a.mprem, a.mprem_nt, a.dplyend, a.dpay, a.frcvpay, a.ipay, a.fpay_cond';
   const { rows: issueRows } = await client.query(
     `SELECT ${cols} FROM ao_plyedr_prem a
       WHERE a.ftype = 'P' AND a.dplyend BETWEEN $1 AND $2
@@ -473,8 +477,11 @@ async function createVouchers(from, to) {
       v.voucher_no = L.policyNoOf(v.vdate, memNextSeq('V', v.vdate), 'V');
       mem.vouchers.push({ ...v, created_at: new Date().toISOString(), status: '已開立' });
       v.ledgerIds.forEach((id) => mem.voucherSrc.add(`${id}|${v.vtype}`));
-      if (v.vtype === 'ISSUE') {
-        for (const row of mem.ledger) if (v.ledgerIds.includes(row.id)) Object.assign(row, { iacc: v.voucher_no, dacc: taipeiToday() });
+      const fields = v.vtype === 'ISSUE' ? { iacc: v.voucher_no, dacc: taipeiToday() } : { ircv_acc: v.voucher_no, drcv_acc: taipeiToday() };
+      for (const row of mem.ledger) if (v.ledgerIds.includes(row.id)) Object.assign(row, fields);
+      mem.bankTxn = mem.bankTxn || [];
+      for (const t of v.bankTxns || []) {
+        mem.bankTxn.push({ id: mem.bankTxn.length + 1, txn_date: v.vdate, bank_code: 'B001', dc: 'D', ...t, voucher_no: v.voucher_no });
       }
     }
     return r;
@@ -486,6 +493,7 @@ async function createVouchers(from, to) {
     const gl = await loadGl(client);
     const p = await pendingForVoucher(client, from, to);
     const r = V.buildVouchers(p.issueRows, p.receiptRows, gl);
+    let bankCode = null;
     for (const v of r.vouchers) {
       v.voucher_no = await nextPolicyNo(client, 'V', v.vdate);
       await client.query(
@@ -501,9 +509,21 @@ async function createVouchers(from, to) {
       await client.query(
         `INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no)
          SELECT unnest($1::bigint[]), $2, $3`, [v.ledgerIds, v.vtype, v.voucher_no]);
-      if (v.vtype === 'ISSUE') { // 帳款檔回寫立帳製票號碼、立帳日期（開立傳票當天）
-        await client.query('UPDATE ao_plyedr_prem SET iacc = $1, dacc = $2 WHERE id = ANY($3::bigint[])',
-          [v.voucher_no, taipeiToday(), v.ledgerIds]);
+      // 帳款檔回寫：立帳傳票 → iacc／dacc；收費傳票 → ircv_acc／drcv_acc（開立傳票當天）
+      const [noCol, dayCol] = v.vtype === 'ISSUE' ? ['iacc', 'dacc'] : ['ircv_acc', 'drcv_acc'];
+      await client.query(`UPDATE ao_plyedr_prem SET ${noCol} = $1, ${dayCol} = $2 WHERE id = ANY($3::bigint[])`,
+        [v.voucher_no, taipeiToday(), v.ledgerIds]);
+      // 銀行存款檔：收費存入預設收費帳戶
+      for (const t of v.bankTxns || []) {
+        if (!bankCode) {
+          const { rows: [b] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
+          if (!b) throw new DbError(500, '請先在 bank_accounts 設定預設收費帳戶（is_default = true）');
+          bankCode = b.bank_code;
+        }
+        await client.query(
+          `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, voucher_no)
+           VALUES ($1, $2, 'D', $3, $4, $5, $6, $7)`,
+          [v.vdate, bankCode, t.amount, t.summary, t.ref_no, t.pay_cond, v.voucher_no]);
       }
     }
     await client.query('COMMIT');
@@ -514,6 +534,26 @@ async function createVouchers(from, to) {
   } finally {
     client.release();
   }
+}
+
+/** 銀行存款明細（期初餘額、逐筆異動與累計餘額） */
+async function listBankTxn(from, to) {
+  if (!usingDb()) {
+    const all = (mem.bankTxn || []).slice().sort((a, b) => a.txn_date.localeCompare(b.txn_date) || a.id - b.id);
+    const sign = (t) => (t.dc === 'D' ? 1 : -1) * t.amount;
+    const opening = all.filter((t) => t.txn_date < from).reduce((s, t) => s + sign(t), 0);
+    let bal = opening;
+    const rows = all.filter((t) => t.txn_date >= from && t.txn_date <= to).map((t) => ({ ...t, bank_name: '保費收費專戶', balance: (bal += sign(t)) }));
+    return { opening, rows, closing: bal };
+  }
+  const [{ opening }] = await q(
+    `SELECT COALESCE(SUM(CASE dc WHEN 'D' THEN amount ELSE -amount END), 0)::bigint AS opening FROM bank_txn WHERE txn_date < $1`, [from]);
+  const rows = await q(
+    `SELECT t.id, t.txn_date, t.bank_code, b.bank_name, t.dc, t.amount, t.summary, t.ref_no, t.pay_cond, t.voucher_no,
+            $3::bigint + SUM(CASE t.dc WHEN 'D' THEN t.amount ELSE -t.amount END) OVER (ORDER BY t.txn_date, t.id) AS balance
+       FROM bank_txn t JOIN bank_accounts b ON b.bank_code = t.bank_code
+      WHERE t.txn_date BETWEEN $1 AND $2 ORDER BY t.txn_date, t.id`, [from, to, opening]);
+  return { opening: Number(opening), rows, closing: rows.length ? Number(rows[rows.length - 1].balance) : Number(opening) };
 }
 
 /** 傳票清單（依傳票日期區間） */
@@ -629,5 +669,5 @@ module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
   issuePolicy, payPolicy, issueExternal, listLedger, getLedger,
   loginAgent, loginCustomer,
-  loadGl, previewVouchers, createVouchers, listVouchers, getVoucher,
+  loadGl, previewVouchers, createVouchers, listVouchers, getVoucher, listBankTxn,
 };

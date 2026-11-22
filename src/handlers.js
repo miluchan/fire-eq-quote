@@ -140,7 +140,7 @@ const handlers = {
     if (method === 'DELETE') {
       const row = await db.getQuote(String(query.no || ''));
       if (!row) throw new HttpError(404, '查無此報價單號');
-      if (row.status1 !== '報價中') throw new HttpError(409, `「${row.status1}」的報價單不可刪除`);
+      if (row.policy_no || row.status1 === '已出單') throw new HttpError(409, '已出單的報價單不可刪除');
       await db.deleteQuote(row.quote_no);
       return ok({ ok: true });
     }
@@ -150,8 +150,9 @@ const handlers = {
     const action = b.action === 'confirm' ? 'confirm' : 'save';
     const existing = b.quoteNo ? await db.getQuote(b.quoteNo) : null;
     if (b.quoteNo && !existing) throw new HttpError(404, '查無此報價單號（可能已刪除）');
-    if (existing && existing.status1 !== '報價中') {
-      throw new HttpError(409, `此報價單狀態為「${existing.status1}」，不可修改`);
+    // 報價中、已要保（尚未出單）都可修改；已要保修改後按「儲存」會回到報價中，需重新確認要保
+    if (existing && (existing.policy_no || existing.status1 === '已出單')) {
+      throw new HttpError(409, '已出單的報價單不可修改');
     }
     const errs = validate(b, action);
     if (errs.length) throw new HttpError(400, `請確認：${errs.join('、')}`);
@@ -250,7 +251,9 @@ const handlers = {
       if (!(Number(it.premium) > 0)) throw new HttpError(400, `${it.kind} 保費需大於 0`);
       if (!toIsoDate(it.start) || !toIsoDate(it.end)) throw new HttpError(400, `${it.kind} 保險期間格式錯誤`);
     }
-    const info = { insuredName: body.insuredName, mailAddr: body.mailAddr, paid: Boolean(body.paid) };
+    // 網投付款方式 → 帳款檔付款狀況 fpay_cond
+    const PAY_COND = { cash: '1', check: '2', bank: '3', card: '4', jkopay: '5' };
+    const info = { insuredName: body.insuredName, mailAddr: body.mailAddr, paid: Boolean(body.paid), payCond: PAY_COND[body.payMethod] || '' };
     // 從 Menu 進入網投的業代會帶代碼憑證；沒有或無效 → 網投 ec9999
     const officer = A.officerOf(A.verifySso(body.agentToken));
     const r = await db.issueExternal({ source, extRef, items },
@@ -317,6 +320,7 @@ const handlers = {
    * GET  ?from=&to=              傳票清單（傳票日期區間）
    * GET  ?preview=1&from=&to=    預覽：區間內尚未開立的帳款會產生哪些傳票（不寫入）
    * GET  ?accounts=1             會計科目與對照設定
+   * GET  ?bank=1&from=&to=       銀行存款明細（期初、逐筆、累計餘額）
    * POST { action:'create', from, to }  傳票開立
    * 日期可用民國 7 碼（1151121）或 YYYY-MM-DD；出單立帳依出單日、收費沖銷依繳費日
    */
@@ -335,7 +339,7 @@ const handlers = {
       if (body.action !== 'create') throw new HttpError(400, '不支援的動作');
       const [from, to] = range(body);
       const r = await db.createVouchers(from, to);
-      return ok({ ok: true, from, to, created: r.vouchers.map(({ ledgerIds, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });
+      return ok({ ok: true, from, to, created: r.vouchers.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });
     }
     if (query.no) {
       const v = await db.getVoucher(String(query.no));
@@ -344,9 +348,10 @@ const handlers = {
     }
     if (query.accounts) return ok(await db.loadGl());
     const [from, to] = range(query);
+    if (query.bank) return ok(await db.listBankTxn(from, to));
     if (query.preview) {
       const r = await db.previewVouchers(from, to);
-      return ok({ from, to, vouchers: r.vouchers.map(({ ledgerIds, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });
+      return ok({ from, to, vouchers: r.vouchers.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });
     }
     return ok(await db.listVouchers(from, to));
   },

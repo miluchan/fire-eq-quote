@@ -9,6 +9,7 @@
  *   RECEIPT 收費沖銷（frcvpay = P，依繳費日 dpay）  收入傳票
  *           借 銀行存款（彙總）
  *           貸 應收保費（逐張保單）
+ *           同時寫入銀行存款檔 bank_txn（依收費單號逐筆存入），帳款檔回寫收費製票號碼／日期
  *
  * 科目代碼、保單字軌對應的收入科目與營業稅率都放在資料表，可直接在 DB 修改
  */
@@ -77,6 +78,34 @@ CREATE TABLE IF NOT EXISTS gl_voucher_src (
   PRIMARY KEY (ledger_id, vtype)
 );
 
+-- ═════════ 銀行存款檔 ═════════
+-- 銀行帳戶（is_default = 收費存入帳戶）
+CREATE TABLE IF NOT EXISTS bank_accounts (
+  bank_code    VARCHAR(8)  PRIMARY KEY,       -- 內部帳戶代號
+  bank_name    VARCHAR(40) NOT NULL,          -- 銀行／分行
+  account_no   VARCHAR(20) NOT NULL DEFAULT '',
+  account_code VARCHAR(10) NOT NULL REFERENCES gl_accounts(code),  -- 對應會計科目
+  is_default   BOOLEAN     NOT NULL DEFAULT false,
+  active       BOOLEAN     NOT NULL DEFAULT true
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_bank_accounts_default ON bank_accounts (is_default) WHERE is_default;
+
+-- 銀行存款異動明細（存入 D／提出 C）
+CREATE TABLE IF NOT EXISTS bank_txn (
+  id         BIGSERIAL   PRIMARY KEY,
+  txn_date   DATE        NOT NULL,
+  bank_code  VARCHAR(8)  NOT NULL REFERENCES bank_accounts(bank_code),
+  dc         CHAR(1)     NOT NULL CHECK (dc IN ('D', 'C')),
+  amount     NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+  summary    VARCHAR(100) NOT NULL DEFAULT '',
+  ref_no     VARCHAR(12) NOT NULL DEFAULT '',  -- 收費單號（R…）
+  pay_cond   VARCHAR(1)  NOT NULL DEFAULT '',  -- 付款狀況 1 現金 2 開票 3 匯款 4 信用卡 5 電子支付
+  voucher_no VARCHAR(16) REFERENCES gl_voucher(voucher_no),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS bank_txn_x1 ON bank_txn (bank_code, txn_date);
+CREATE INDEX IF NOT EXISTS bank_txn_x2 ON bank_txn (voucher_no);
+
 -- 範例科目（已存在不覆蓋，保留在 DB 改過的內容）
 INSERT INTO gl_accounts (code, name, category, dc) VALUES
   ('1113', '銀行存款',                     '資產', 'D'),
@@ -92,6 +121,10 @@ INSERT INTO gl_account_map (map_key, account_code, note) VALUES
   ('BANK', '1113', '收費入帳銀行'),
   ('TAX',  '2131', '保費內含營業稅')
 ON CONFLICT (map_key) DO NOTHING;
+
+INSERT INTO bank_accounts (bank_code, bank_name, account_no, account_code, is_default) VALUES
+  ('B001', '保費收費專戶（請改為實際銀行）', '', '1113', true)
+ON CONFLICT (bank_code) DO NOTHING;
 
 INSERT INTO gl_premium_map (prefix, label, revenue_code, tax_rate) VALUES
   ('PF', '住宅火災保險',         '4111', 0.05),
@@ -192,6 +225,7 @@ function buildVouchers(issueRows, receiptRows, gl) {
   for (const [day, rows] of byDay(receiptRows, 'dpay')) {
     const credits = [];
     const ids = [];
+    const deposits = new Map(); // 收費單號 → 銀行存款檔一筆
     let total = 0;
     for (const r of rows) {
       const amt = amountOf(r);
@@ -199,6 +233,12 @@ function buildVouchers(issueRows, receiptRows, gl) {
       credits.push({ account_code: gl.map.AR, dr: 0, cr: amt, ipolicy1: r.ipolicy1, memo: `收費 ${r.nassured || ''}`.trim() });
       total += amt;
       ids.push(r.id);
+      const ref = String(r.ipay || '').trim();
+      const key = ref || `#${r.id}`;
+      const dep = deposits.get(key) || { ref_no: ref, pay_cond: String(r.fpay_cond || '').trim(), amount: 0, policies: [] };
+      dep.amount += amt;
+      dep.policies.push(String(r.ipolicy1).trim());
+      deposits.set(key, dep);
     }
     if (!ids.length) continue;
     finish({
@@ -206,6 +246,10 @@ function buildVouchers(issueRows, receiptRows, gl) {
       summary: `${roc(day)} 保費收款 ${ids.length} 筆`,
       lines: [{ account_code: gl.map.BANK, dr: total, cr: 0, ipolicy1: '', memo: '保費收款' }, ...credits],
       ledgerIds: ids,
+      bankTxns: [...deposits.values()].map((d) => ({
+        amount: d.amount, ref_no: d.ref_no, pay_cond: d.pay_cond,
+        summary: `保費收款 ${d.policies.join('、')}`.slice(0, 100),
+      })),
     });
   }
 

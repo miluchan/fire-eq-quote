@@ -293,6 +293,9 @@
     const canIssue = Boolean(q && q.status1 === '已要保' && !q.policy_no);
     $('btnIssue').disabled = !canIssue;
     $('btnIssue').title = canIssue ? '' : (q?.policy_no ? '已出單' : '需先確認要保');
+    const notIssued = Boolean(q && !q.policy_no && q.status1 !== '已出單');
+    $('btnEdit').classList.toggle('hidden', !(notIssued && mode === 'view'));
+    $('btnDelete').classList.toggle('hidden', !notIssued);
     const canPay = Boolean(q && q.status1 === '已出單' && q.policy_no && q.status2 === '未繳費');
     $('btnPay').disabled = !canPay;
     $('btnPay').title = canPay ? '' : (q?.policy_no ? `繳費狀態：${q.status2}` : '需先出單');
@@ -303,11 +306,14 @@
     mode = m;
     const ro = m === 'view';
     $$('#f input, #f select, #f button').forEach((el) => {
-      if (['quoteNo', 'prevQuoteNo', 'periodMonths', 'btnIssue', 'btnPay'].includes(el.id) || el.classList.contains('follow-prop')) return;
+      if (['quoteNo', 'prevQuoteNo', 'periodMonths', 'btnIssue', 'btnPay', 'btnEdit', 'btnDelete'].includes(el.id) || el.classList.contains('follow-prop')) return;
       el.disabled = ro;
     });
     $('btnSave').classList.toggle('hidden', ro);
     $('btnConfirm').classList.toggle('hidden', ro);
+    const notIssued = Boolean(current && !current.policy_no && current.status1 !== '已出單');
+    $('btnEdit').classList.toggle('hidden', !(ro && notIssued));
+    $('btnDelete').classList.toggle('hidden', !notIssued);
     const banner = $('modeBanner');
     banner.classList.toggle('hidden', !note);
     banner.textContent = note || '';
@@ -427,12 +433,15 @@
     $('vmPreview').addEventListener('click', () => withBusy($('vmPreview'), previewVouchers));
     $('vmCreate').addEventListener('click', () => withBusy($('vmCreate'), createVouchers));
     $('vmList').addEventListener('click', () => withBusy($('vmList'), listVouchers));
+    $('vmBank').addEventListener('click', () => withBusy($('vmBank'), listBank));
     $('vmBody').addEventListener('click', (e) => {
       const b = e.target.closest('button[data-vno]');
       if (b) openVoucherDetail(b.dataset.vno).catch((err) => alert(err.message));
     });
     $('btnIssue').addEventListener('click', () => withBusy($('btnIssue'), issuePolicy));
     $('btnPay').addEventListener('click', openPay);
+    $('btnEdit').addEventListener('click', editCurrent);
+    $('btnDelete').addEventListener('click', () => withBusy($('btnDelete'), deleteCurrent));
     $('payOk').addEventListener('click', () => withBusy($('payOk'), payPolicy));
 
     // 帳款檔
@@ -517,9 +526,12 @@
     fillFromQuote(q, false);
     current = q;
     renderStatus(q);
-    const editable = wantEdit && q.status1 === '報價中';
+    const issued = Boolean(q.policy_no || q.status1 === '已出單');
+    const editable = wantEdit && !issued;
     setMode(editable ? 'edit' : 'view',
-      editable ? '' : `檢視模式：報價單 ${q.quote_no}（${q.status1}／${q.status2}）${q.status1 !== '報價中' ? '，已非報價中，不可修改' : ''}。按右上「清除畫面」可開新報價。`);
+      editable ? '' : `檢視模式：報價單 ${q.quote_no}（${q.status1}／${q.status2}）。${issued
+        ? (q.status2 === '未繳費' ? '已出單，可按下方「確認繳費」。' : '已出單，不可修改。')
+        : (q.status1 === '已要保' ? '可按下方「確認出單」，或「修改」、「刪除」。' : '可按下方「修改」或「刪除」。')}`);
     try { renderCalc(await api('/api/calc', collect())); } catch (e) { clearCalc(); }
     msg(editable ? `已載入報價單 ${q.quote_no}，可修改後儲存` : '');
   }
@@ -579,7 +591,7 @@
       const rows = await api('/api/quotes?' + p.toString());
       $('qmCount').textContent = `共 ${rows.length} 筆`;
       $('qmBody').innerHTML = rows.length ? rows.map((r) => {
-        const editable = r.status1 === '報價中';
+        const editable = r.status1 !== '已出單'; // 報價中、已要保（未出單）可修改／刪除
         return `<tr>
           <td>${esc(r.quote_no)}</td>
           <td>${esc(r.applicant_name)}</td>
@@ -592,8 +604,8 @@
           <td><span class="tag s1">${esc(r.status1)}</span></td>
           <td><span class="tag s2">${esc(r.status2)}</span></td>
           <td><button type="button" data-act="view" data-no="${esc(r.quote_no)}">查詢</button></td>
-          <td><button type="button" data-act="edit" data-no="${esc(r.quote_no)}" ${editable ? '' : 'disabled title="非報價中不可修改"'}>修改</button></td>
-          <td><button type="button" data-act="del" data-no="${esc(r.quote_no)}" class="danger" ${editable ? '' : 'disabled title="非報價中不可刪除"'}>刪除</button></td>
+          <td><button type="button" data-act="edit" data-no="${esc(r.quote_no)}" ${editable ? '' : 'disabled title="已出單不可修改"'}>修改</button></td>
+          <td><button type="button" data-act="del" data-no="${esc(r.quote_no)}" class="danger" ${editable ? '' : 'disabled title="已出單不可刪除"'}>刪除</button></td>
         </tr>`;
       }).join('') : '<tr><td colspan="13" class="center muted">查無資料</td></tr>';
     } catch (e) {
@@ -629,6 +641,23 @@
     renderStatus(current);
     setMode('view', `報價單 ${current.quote_no} 已出單，保單號碼 ${r.policyNo}（已出單／${current.status2}）。可於右上「帳款檔查詢」查看帳款資料。`);
     msg(`出單成功，保單號碼 ${r.policyNo}，保費 ${fmt(r.ledger.mprem)} 元已寫入帳款檔`);
+  }
+
+  // ── 查詢後修改／刪除 ──────────────────────────────
+  function editCurrent() {
+    if (!current) return;
+    setMode('edit', current.status1 === '已要保' ? `修改已要保的報價單 ${current.quote_no}：按「儲存報價單」會回到報價中，需再「確認要保」才能出單。` : '');
+    renderStatus(current);
+    msg(`報價單 ${current.quote_no} 修改中，改完請按「儲存報價單」或「確認要保」`);
+  }
+
+  async function deleteCurrent() {
+    if (!current) return;
+    if (!confirm(`確定刪除報價單 ${current.quote_no}？`)) return;
+    await api('/api/quotes?no=' + encodeURIComponent(current.quote_no), undefined, 'DELETE');
+    const no = current.quote_no;
+    resetForm();
+    msg(`報價單 ${no} 已刪除`);
   }
 
   // ── 確認繳費（虛擬收費）───────────────────────────
@@ -783,6 +812,27 @@
           <td>${esc(v.summary)}</td><td class="r">${fmt(v.total_dr)}</td><td class="r">${fmt(v.total_cr)}</td>
           <td class="center">${esc(v.doc_count)}</td><td>${esc(v.status)}</td>
           <td><button type="button" data-vno="${esc(v.voucher_no)}">內容</button></td></tr>`).join('')}</tbody></table>` : '';
+    } catch (e) { vNote(e.message, true); }
+  }
+
+  const PAY_COND = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
+  async function listBank() {
+    try {
+      const { from, to } = vRange();
+      const r = await api(`/api/vouchers?bank=1&from=${from}&to=${to}`);
+      vNote(`銀行存款明細 ${from} ～ ${to}　共 ${r.rows.length} 筆`);
+      $('vmBody').innerHTML = `<table class="list"><thead><tr>
+          <th>日期</th><th>帳戶</th><th>摘要</th><th>收費單號</th><th>付款方式</th><th class="r">存入</th><th class="r">提出</th><th class="r">餘額</th><th>傳票號碼</th>
+        </tr></thead><tbody>
+        <tr class="total"><td colspan="7" class="r">期初餘額</td><td class="r">${fmt(r.opening)}</td><td></td></tr>
+        ${r.rows.map((t) => `<tr>
+          <td>${rocCompact(t.txn_date)}</td><td>${esc(t.bank_name)}</td><td>${esc(t.summary)}</td><td>${esc(t.ref_no)}</td>
+          <td>${esc(PAY_COND[String(t.pay_cond).trim()] || '')}</td>
+          <td class="r">${t.dc === 'D' ? fmt(t.amount) : ''}</td><td class="r">${t.dc === 'C' ? fmt(t.amount) : ''}</td>
+          <td class="r">${fmt(t.balance)}</td>
+          <td>${t.voucher_no ? `<button type="button" data-vno="${esc(t.voucher_no)}">${esc(t.voucher_no)}</button>` : ''}</td></tr>`).join('')}
+        <tr class="total"><td colspan="7" class="r">期末餘額</td><td class="r">${fmt(r.closing)}</td><td></td></tr>
+        </tbody></table>`;
     } catch (e) { vNote(e.message, true); }
   }
 
