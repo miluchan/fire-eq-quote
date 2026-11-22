@@ -289,11 +289,11 @@ async function nextPolicyNo(client, prefix, day) {
  * 同一 source + extRef + 保單字軌只會出一次；重送時直接回傳原保單號（冪等）
  * build(item, policyNo, day) 回傳要寫入帳款檔的欄位
  */
-async function issueExternal({ source, extRef, items }, build) {
+async function issueExternal({ source, extRef, items, payment }, build) {
   if (!usingDb()) {
     mem.extIssue = mem.extIssue || new Map();
     const day = taipeiToday();
-    let memReceipt = null;
+    const newIds = [];
     const policies = items.map((it) => {
       const key = `${source}|${extRef}|${it.kind}`;
       if (mem.extIssue.has(key)) return { kind: it.kind, policyNo: mem.extIssue.get(key), existed: true };
@@ -301,12 +301,17 @@ async function issueExternal({ source, extRef, items }, build) {
       const row = { id: mem.ledger.length + 1, created_at: new Date().toISOString() };
       for (const f of L.LEDGER_FIELDS) row[f.name] = f.type === 'DATE' ? null : /^(DECIMAL|INTEGER|SMALLINT)/.test(f.type) ? 0 : '';
       Object.assign(row, build(it, policyNo, day));
-      if (row.frcvpay === 'P') row.ipay = memReceipt = memReceipt || L.policyNoOf(day, memNextSeq('R', day), 'R');
       mem.ledger.push(row);
+      newIds.push(row.id);
       mem.extIssue.set(key, policyNo);
       return { kind: it.kind, policyNo, existed: false };
     });
-    return { day, policies };
+    let receipt = null;
+    if (payment && newIds.length) {
+      const amount = mem.ledger.filter((r) => newIds.includes(r.id)).reduce((t, r) => t + Number(r.mprem_nt), 0);
+      receipt = memReceiveAndApply({ ...payment, day, source, refNo: extRef, amount, ledgerIds: newIds });
+    }
+    return { day, policies, receipt };
   }
 
   const client = await getPool().connect();
@@ -316,25 +321,31 @@ async function issueExternal({ source, extRef, items }, build) {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${source}|${extRef}`]);
     const { rows: [d] } = await client.query(`SELECT to_char((now() AT TIME ZONE 'Asia/Taipei')::date, 'YYYY-MM-DD') AS day`);
     const policies = [];
-    let receiptNo = null; // 同一次網投繳費（強制＋任意）共用一張收費單號
+    const newIds = [];
+    let amount = 0;
     for (const it of items) {
       const { rows: [ex] } = await client.query(
         'SELECT ipolicy1 FROM ext_policy_issue WHERE source = $1 AND ext_ref = $2 AND kind = $3', [source, extRef, it.kind]);
       if (ex) { policies.push({ kind: it.kind, policyNo: ex.ipolicy1, existed: true }); continue; }
       const policyNo = await nextPolicyNo(client, it.kind, d.day);
       const rec = build(it, policyNo, d.day);
-      if (rec.frcvpay === 'P') rec.ipay = receiptNo = receiptNo || await nextPolicyNo(client, 'R', d.day);
       const cols = Object.keys(rec);
-      await client.query(
-        `INSERT INTO ao_plyedr_prem (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')})`,
+      const { rows: [ins] } = await client.query(
+        `INSERT INTO ao_plyedr_prem (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING id`,
         cols.map((c) => rec[c]));
+      newIds.push(ins.id);
+      amount += Number(rec.mprem_nt);
       await client.query(
         'INSERT INTO ext_policy_issue (source, ext_ref, kind, ipolicy1) VALUES ($1, $2, $3, $4)',
         [source, extRef, it.kind, policyNo]);
       policies.push({ kind: it.kind, policyNo, existed: false });
     }
+    // 已線上繳費：金流入帳 → 暫收 → 沖銷（強制＋任意共用一張收費單號）
+    const receipt = payment && newIds.length
+      ? await receiveAndApply(client, { ...payment, day: d.day, source, refNo: extRef, amount, ledgerIds: newIds })
+      : null;
     await client.query('COMMIT');
-    return { day: d.day, policies };
+    return { day: d.day, policies, receipt };
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
@@ -433,7 +444,8 @@ async function pendingForVoucher(client, from, to) {
     const inRange = (d) => d && d >= from && d <= to;
     return {
       issueRows: mem.ledger.filter((r) => r.ftype === 'P' && inRange(r.dplyend) && !done.has(`${r.id}|ISSUE`)),
-      receiptRows: mem.ledger.filter((r) => r.ftype === 'P' && r.frcvpay === 'P' && inRange(r.dpay) && !done.has(`${r.id}|RECEIPT`)),
+      receiptRows: mem.ledger.filter((r) => r.ftype === 'P' && r.frcvpay === 'P' && inRange(r.dpay) && !done.has(`${r.id}|RECEIPT`))
+        .map((r) => ({ ...r, bank_txn_id: ((mem.bankTxn || []).find((t) => t.ref_no && t.ref_no === r.ipay && !t.voucher_no) || {}).id || null })),
     };
   }
   const cols = 'a.id, a.ipolicy1, a.nassured, a.insure_type, a.mprem, a.mprem_nt, a.dplyend, a.dpay, a.frcvpay, a.ipay, a.fpay_cond';
@@ -442,8 +454,10 @@ async function pendingForVoucher(client, from, to) {
       WHERE a.ftype = 'P' AND a.dplyend BETWEEN $1 AND $2
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = a.id AND s.vtype = 'ISSUE')
       ORDER BY a.dplyend, a.ipolicy1`, [from, to]);
+  // 收費沖銷：已收費帳款＋對應的銀行存款檔（沖銷時已建立、尚未開傳票）
   const { rows: receiptRows } = await client.query(
-    `SELECT ${cols} FROM ao_plyedr_prem a
+    `SELECT ${cols}, t.id AS bank_txn_id FROM ao_plyedr_prem a
+       LEFT JOIN bank_txn t ON a.ipay <> '' AND t.ref_no = a.ipay AND t.dc = 'D' AND t.voucher_no IS NULL
       WHERE a.ftype = 'P' AND a.frcvpay = 'P' AND a.dpay BETWEEN $1 AND $2
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = a.id AND s.vtype = 'RECEIPT')
       ORDER BY a.dpay, a.ipolicy1`, [from, to]);
@@ -481,7 +495,9 @@ async function createVouchers(from, to) {
       for (const row of mem.ledger) if (v.ledgerIds.includes(row.id)) Object.assign(row, fields);
       mem.bankTxn = mem.bankTxn || [];
       for (const t of v.bankTxns || []) {
-        mem.bankTxn.push({ id: mem.bankTxn.length + 1, txn_date: v.vdate, bank_code: 'B001', dc: 'D', ...t, voucher_no: v.voucher_no });
+        const ex = t.bank_txn_id && mem.bankTxn.find((x) => x.id === t.bank_txn_id);
+        if (ex) ex.voucher_no = v.voucher_no; // 壓銀存傳票號碼
+        else mem.bankTxn.push({ id: mem.bankTxn.length + 1, txn_date: v.vdate, bank_code: 'B001', dc: 'D', ...t, voucher_no: v.voucher_no });
       }
     }
     return r;
@@ -513,8 +529,12 @@ async function createVouchers(from, to) {
       const [noCol, dayCol] = v.vtype === 'ISSUE' ? ['iacc', 'dacc'] : ['ircv_acc', 'drcv_acc'];
       await client.query(`UPDATE ao_plyedr_prem SET ${noCol} = $1, ${dayCol} = $2 WHERE id = ANY($3::bigint[])`,
         [v.voucher_no, taipeiToday(), v.ledgerIds]);
-      // 銀行存款檔：收費存入預設收費帳戶
+      // 銀行存款檔：沖銷時已建立 → 壓傳票號碼；舊資料（沒有銀行存款檔）→ 補建一筆
       for (const t of v.bankTxns || []) {
+        if (t.bank_txn_id) {
+          await client.query('UPDATE bank_txn SET voucher_no = $1 WHERE id = $2', [v.voucher_no, t.bank_txn_id]);
+          continue;
+        }
         if (!bankCode) {
           const { rows: [b] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
           if (!b) throw new DbError(500, '請先在 bank_accounts 設定預設收費帳戶（is_default = true）');
@@ -586,10 +606,66 @@ async function getVoucher(no) {
   return h;
 }
 
+// ═════════ 收費：金流入帳 → 立暫收保費檔 → 保費沖銷 → 帳款壓已收費、立銀行存款檔 ═════════
+// 之後「傳票開立」依銀行存款檔開收入傳票（借 銀行存款／貸 應收保費），再把傳票號碼壓回銀行存款檔
+
 /**
- * 確認繳費（虛擬收費，單一交易）：已出單＋未繳費 → 帳款檔改已收費、寫收費日期／收費單號／付款狀況，報價單改已繳費
- * 收費單號 R + 民國年月日 + 4 碼；之後「傳票開立」會依收費日期開收入傳票（借 銀行存款／貸 應收保費）
+ * 金流入帳＋沖銷（需在交易內呼叫）
+ * pay: { day, source, refNo, payer, payCond, amount, ledgerIds }
+ * 1. 立暫收保費檔（給收費單號 R + 民國年月日 + 4 碼）
+ * 2. 金額與這些帳款的應收保費合計相符 → 帳款檔壓已收費（frcvpay P、dpay、ipay、fpay_cond）
+ *    → 立銀行存款檔（存入預設收費帳戶，傳票號碼待開傳票時回壓）→ 暫收改已沖銷
+ *    金額不符 → 留在暫收（未沖銷），等人工處理
  */
+async function receiveAndApply(client, pay) {
+  if (!usingDb()) return memReceiveAndApply(pay);
+  const rcvNo = await nextPolicyNo(client, 'R', pay.day);
+  const { rows: [sus] } = await client.query(
+    `INSERT INTO prem_suspense (rcv_no, rcv_date, source, ref_no, payer, amount, pay_cond)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+    [rcvNo, pay.day, pay.source, String(pay.refNo || '').slice(0, 40), String(pay.payer || '').slice(0, 120), pay.amount, pay.payCond || '']);
+  const { rows: [due] } = await client.query(
+    `SELECT count(*)::int AS n, COALESCE(SUM(mprem_nt), 0)::bigint AS amt
+       FROM ao_plyedr_prem WHERE id = ANY($1::bigint[]) AND frcvpay = 'N'`, [pay.ledgerIds]);
+  if (due.n !== pay.ledgerIds.length || Number(due.amt) !== Number(pay.amount)) {
+    return { rcvNo, applied: false, reason: `入帳 ${pay.amount} 元與應收 ${due.amt} 元不符，已列暫收待沖銷` };
+  }
+  const { rows: policies } = await client.query(
+    `UPDATE ao_plyedr_prem SET frcvpay = 'P', dpay = $2, ipay = $3, fpay_cond = $4
+      WHERE id = ANY($1::bigint[]) RETURNING ipolicy1`, [pay.ledgerIds, pay.day, rcvNo, pay.payCond || '']);
+  const { rows: [bank] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
+  if (!bank) throw new DbError(500, '請先在 bank_accounts 設定預設收費帳戶（is_default = true）');
+  const summary = `保費收款 ${policies.map((x) => String(x.ipolicy1).trim()).join('、')}`.slice(0, 100);
+  const { rows: [txn] } = await client.query(
+    `INSERT INTO bank_txn (txn_date, bank_code, dc, amount, summary, ref_no, pay_cond, suspense_id)
+     VALUES ($1, $2, 'D', $3, $4, $5, $6, $7) RETURNING id`,
+    [pay.day, bank.bank_code, pay.amount, summary, rcvNo, pay.payCond || '', sus.id]);
+  await client.query(
+    `UPDATE prem_suspense SET status = '已沖銷', matched_at = now(), bank_txn_id = $2 WHERE id = $1`, [sus.id, txn.id]);
+  return { rcvNo, applied: true };
+}
+
+function memReceiveAndApply(pay) {
+  mem.suspense = mem.suspense || [];
+  mem.bankTxn = mem.bankTxn || [];
+  const rcvNo = L.policyNoOf(pay.day, memNextSeq('R', pay.day), 'R');
+  const sus = { id: mem.suspense.length + 1, rcv_no: rcvNo, rcv_date: pay.day, source: pay.source, ref_no: pay.refNo || '', payer: pay.payer || '',
+    amount: pay.amount, pay_cond: pay.payCond || '', status: '未沖銷', bank_txn_id: null, created_at: new Date().toISOString() };
+  mem.suspense.push(sus);
+  const rows = mem.ledger.filter((r) => pay.ledgerIds.includes(r.id) && r.frcvpay === 'N');
+  const due = rows.reduce((t, r) => t + Number(r.mprem_nt), 0);
+  if (rows.length !== pay.ledgerIds.length || due !== Number(pay.amount)) {
+    return { rcvNo, applied: false, reason: `入帳 ${pay.amount} 元與應收 ${due} 元不符，已列暫收待沖銷` };
+  }
+  rows.forEach((r) => Object.assign(r, { frcvpay: 'P', dpay: pay.day, ipay: rcvNo, fpay_cond: pay.payCond || '' }));
+  const txn = { id: mem.bankTxn.length + 1, txn_date: pay.day, bank_code: 'B001', dc: 'D', amount: pay.amount,
+    summary: `保費收款 ${rows.map((r) => r.ipolicy1).join('、')}`, ref_no: rcvNo, pay_cond: pay.payCond || '', suspense_id: sus.id, voucher_no: null };
+  mem.bankTxn.push(txn);
+  Object.assign(sus, { status: '已沖銷', bank_txn_id: txn.id, matched_at: new Date().toISOString() });
+  return { rcvNo, applied: true };
+}
+
+/** 住火確認繳費（模擬金流入帳）：已出單＋未繳費 → 入帳、沖銷；成功後報價單改已繳費 */
 async function payPolicy(quoteNo, payCond) {
   const check = (q) => {
     if (!q || q.deleted_at) throw new DbError(404, '查無此報價單號');
@@ -599,13 +675,12 @@ async function payPolicy(quoteNo, payCond) {
   if (!usingDb()) {
     const q = mem.quotes.get(quoteNo);
     check(q);
-    const day = taipeiToday();
-    const receiptNo = L.policyNoOf(day, memNextSeq('R', day), 'R');
     const row = mem.ledger.find((r) => r.ipolicy1 === q.policy_no && r.ftype === 'P');
     if (!row || row.frcvpay !== 'N') throw new DbError(409, '帳款檔不是未收費狀態，無法繳費');
-    Object.assign(row, { frcvpay: 'P', dpay: day, ipay: receiptNo, fpay_cond: payCond });
+    const r = memReceiveAndApply({ day: taipeiToday(), source: 'fire-pay', refNo: quoteNo, payer: row.nassured, payCond,
+      amount: Number(row.mprem_nt), ledgerIds: [row.id] });
     q.status2 = '已繳費';
-    return { receiptNo, ledger: row, quote: q };
+    return { receiptNo: r.rcvNo, ledger: row, quote: q };
   }
   const client = await getPool().connect();
   try {
@@ -613,22 +688,34 @@ async function payPolicy(quoteNo, payCond) {
     const { rows: [q] } = await client.query(
       'SELECT * FROM quotes WHERE quote_no = $1 AND deleted_at IS NULL FOR UPDATE', [quoteNo]);
     check(q);
-    const day = taipeiToday();
-    const receiptNo = await nextPolicyNo(client, 'R', day);
-    const { rows: [ledger] } = await client.query(
-      `UPDATE ao_plyedr_prem SET frcvpay = 'P', dpay = $2, ipay = $3, fpay_cond = $4
-        WHERE ipolicy1 = $1 AND ftype = 'P' AND frcvpay = 'N' RETURNING *`, [q.policy_no, day, receiptNo, payCond]);
-    if (!ledger) throw new DbError(409, '帳款檔不是未收費狀態，無法繳費');
+    const { rows: [row] } = await client.query(
+      `SELECT id, nassured, mprem_nt FROM ao_plyedr_prem WHERE ipolicy1 = $1 AND ftype = 'P' AND frcvpay = 'N' FOR UPDATE`, [q.policy_no]);
+    if (!row) throw new DbError(409, '帳款檔不是未收費狀態，無法繳費');
+    const r = await receiveAndApply(client, { day: taipeiToday(), source: 'fire-pay', refNo: quoteNo, payer: row.nassured, payCond,
+      amount: Number(row.mprem_nt), ledgerIds: [row.id] });
+    if (!r.applied) throw new DbError(409, r.reason);
+    const { rows: [ledger] } = await client.query('SELECT * FROM ao_plyedr_prem WHERE id = $1', [row.id]);
     const { rows: [quote] } = await client.query(
       `UPDATE quotes SET status2 = '已繳費', updated_at = now() WHERE quote_no = $1 RETURNING *`, [quoteNo]);
     await client.query('COMMIT');
-    return { receiptNo, ledger, quote };
+    return { receiptNo: r.rcvNo, ledger, quote };
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
   }
+}
+
+/** 暫收保費檔清單（入帳日區間） */
+async function listSuspense(from, to) {
+  if (!usingDb()) {
+    return (mem.suspense || []).filter((x) => x.rcv_date >= from && x.rcv_date <= to)
+      .map((x) => ({ ...x, voucher_no: ((mem.bankTxn || []).find((t) => t.id === x.bank_txn_id) || {}).voucher_no || null }));
+  }
+  return q(
+    `SELECT s.*, t.voucher_no FROM prem_suspense s LEFT JOIN bank_txn t ON t.id = s.bank_txn_id
+      WHERE s.rcv_date BETWEEN $1 AND $2 ORDER BY s.rcv_no`, [from, to]);
 }
 
 /** 帳款檔清單（可依保單號碼/報價單號/要保人、收支註記、類別型態篩選） */
@@ -667,7 +754,7 @@ async function getLedger(id) {
 
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
-  issuePolicy, payPolicy, issueExternal, listLedger, getLedger,
+  issuePolicy, payPolicy, listSuspense, issueExternal, listLedger, getLedger,
   loginAgent, loginCustomer,
   loadGl, previewVouchers, createVouchers, listVouchers, getVoucher, listBankTxn,
 };

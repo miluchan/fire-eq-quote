@@ -434,6 +434,7 @@
     $('vmCreate').addEventListener('click', () => withBusy($('vmCreate'), createVouchers));
     $('vmList').addEventListener('click', () => withBusy($('vmList'), listVouchers));
     $('vmBank').addEventListener('click', () => withBusy($('vmBank'), listBank));
+    $('vmSusp').addEventListener('click', () => withBusy($('vmSusp'), listSuspense));
     $('vmBody').addEventListener('click', (e) => {
       const b = e.target.closest('button[data-vno]');
       if (b) openVoucherDetail(b.dataset.vno).catch((err) => alert(err.message));
@@ -833,6 +834,23 @@
           <td>${t.voucher_no ? `<button type="button" data-vno="${esc(t.voucher_no)}">${esc(t.voucher_no)}</button>` : ''}</td></tr>`).join('')}
         <tr class="total"><td colspan="7" class="r">期末餘額</td><td class="r">${fmt(r.closing)}</td><td></td></tr>
         </tbody></table>`;
+    } catch (e) { vNote(e.message, true); }
+  }
+
+  const SRC = { 'car-online': '汽車險網投', 'fire-pay': '住火繳費', bank: '銀行匯入' };
+  async function listSuspense() {
+    try {
+      const { from, to } = vRange();
+      const rows = await api(`/api/vouchers?suspense=1&from=${from}&to=${to}`);
+      const open = rows.filter((r) => r.status !== '已沖銷');
+      vNote(`暫收保費 ${from} ～ ${to}　共 ${rows.length} 筆${open.length ? `，未沖銷 ${open.length} 筆` : ''}`, open.length > 0);
+      $('vmBody').innerHTML = rows.length ? `<table class="list"><thead><tr>
+          <th>收費單號</th><th>入帳日</th><th>來源</th><th>單號</th><th>付款人</th><th>付款方式</th><th class="r">金額</th><th>狀態</th><th>銀存傳票</th>
+        </tr></thead><tbody>${rows.map((r) => `<tr>
+          <td><b>${esc(r.rcv_no)}</b></td><td>${rocCompact(r.rcv_date)}</td><td>${esc(SRC[r.source] || r.source)}</td><td>${esc(r.ref_no)}</td>
+          <td>${esc(r.payer)}</td><td>${esc(PAY_COND[String(r.pay_cond).trim()] || '')}</td><td class="r">${fmt(r.amount)}</td>
+          <td><span class="tag s2">${esc(r.status)}</span></td>
+          <td>${r.voucher_no ? `<button type="button" data-vno="${esc(r.voucher_no)}">${esc(r.voucher_no)}</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '';
     } catch (e) { vNote(e.message, true); }
   }
 

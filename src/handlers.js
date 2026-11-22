@@ -253,10 +253,12 @@ const handlers = {
     }
     // 網投付款方式 → 帳款檔付款狀況 fpay_cond
     const PAY_COND = { cash: '1', check: '2', bank: '3', card: '4', jkopay: '5' };
-    const info = { insuredName: body.insuredName, mailAddr: body.mailAddr, paid: Boolean(body.paid), payCond: PAY_COND[body.payMethod] || '' };
+    // 出單時帳款一律先未收費；已線上繳費者在同一交易內：金流入帳 → 暫收 → 沖銷 → 壓已收費、立銀行存款檔
+    const info = { insuredName: body.insuredName, mailAddr: body.mailAddr, paid: false };
+    const payment = body.paid ? { payCond: PAY_COND[body.payMethod] || '', payer: body.insuredName } : null;
     // 從 Menu 進入網投的業代會帶代碼憑證；沒有或無效 → 網投 ec9999
     const officer = A.officerOf(A.verifySso(body.agentToken));
-    const r = await db.issueExternal({ source, extRef, items },
+    const r = await db.issueExternal({ source, extRef, items, payment },
       (it, policyNo, day) => ({ ...buildExternalLedger(it, policyNo, day, info), ...officer }));
     return ok({ ok: true, ...r });
   },
@@ -321,6 +323,7 @@ const handlers = {
    * GET  ?preview=1&from=&to=    預覽：區間內尚未開立的帳款會產生哪些傳票（不寫入）
    * GET  ?accounts=1             會計科目與對照設定
    * GET  ?bank=1&from=&to=       銀行存款明細（期初、逐筆、累計餘額）
+   * GET  ?suspense=1&from=&to=   暫收保費檔（入帳日區間）
    * POST { action:'create', from, to }  傳票開立
    * 日期可用民國 7 碼（1151121）或 YYYY-MM-DD；出單立帳依出單日、收費沖銷依繳費日
    */
@@ -349,6 +352,7 @@ const handlers = {
     if (query.accounts) return ok(await db.loadGl());
     const [from, to] = range(query);
     if (query.bank) return ok(await db.listBankTxn(from, to));
+    if (query.suspense) return ok(await db.listSuspense(from, to));
     if (query.preview) {
       const r = await db.previewVouchers(from, to);
       return ok({ from, to, vouchers: r.vouchers.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });

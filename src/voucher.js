@@ -104,6 +104,24 @@ CREATE TABLE IF NOT EXISTS bank_txn (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS bank_txn_x1 ON bank_txn (bank_code, txn_date);
+ALTER TABLE bank_txn ADD COLUMN IF NOT EXISTS suspense_id BIGINT;   -- 來源暫收保費檔
+
+-- 暫收保費檔：金流入帳先立暫收，沖銷到帳款後才立銀行存款檔
+CREATE TABLE IF NOT EXISTS prem_suspense (
+  id          BIGSERIAL   PRIMARY KEY,
+  rcv_no      VARCHAR(12) NOT NULL UNIQUE,     -- 收費單號 R + 民國年月日 + 4 碼（沖銷後寫入帳款檔 ipay）
+  rcv_date    DATE        NOT NULL,            -- 入帳日
+  source      VARCHAR(20) NOT NULL,            -- car-online 汽車險網投 / fire-pay 住火繳費 / bank 銀行匯入
+  ref_no      VARCHAR(40) NOT NULL DEFAULT '', -- 報價單號／外部單號
+  payer       VARCHAR(120) NOT NULL DEFAULT '',
+  amount      NUMERIC(14,0) NOT NULL CHECK (amount > 0),
+  pay_cond    VARCHAR(1)  NOT NULL DEFAULT '', -- 1 現金 2 開票 3 匯款 4 信用卡 5 電子支付
+  status      VARCHAR(4)  NOT NULL DEFAULT '未沖銷',  -- 未沖銷 / 已沖銷
+  matched_at  TIMESTAMPTZ,
+  bank_txn_id BIGINT,                          -- 沖銷後建立的銀行存款檔
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS prem_suspense_x1 ON prem_suspense (rcv_date, status);
 CREATE INDEX IF NOT EXISTS bank_txn_x2 ON bank_txn (voucher_no);
 
 -- 範例科目（已存在不覆蓋，保留在 DB 改過的內容）
@@ -235,7 +253,7 @@ function buildVouchers(issueRows, receiptRows, gl) {
       ids.push(r.id);
       const ref = String(r.ipay || '').trim();
       const key = ref || `#${r.id}`;
-      const dep = deposits.get(key) || { ref_no: ref, pay_cond: String(r.fpay_cond || '').trim(), amount: 0, policies: [] };
+      const dep = deposits.get(key) || { ref_no: ref, pay_cond: String(r.fpay_cond || '').trim(), amount: 0, policies: [], bank_txn_id: r.bank_txn_id || null };
       dep.amount += amt;
       dep.policies.push(String(r.ipolicy1).trim());
       deposits.set(key, dep);
@@ -247,7 +265,7 @@ function buildVouchers(issueRows, receiptRows, gl) {
       lines: [{ account_code: gl.map.BANK, dr: total, cr: 0, ipolicy1: '', memo: '保費收款' }, ...credits],
       ledgerIds: ids,
       bankTxns: [...deposits.values()].map((d) => ({
-        amount: d.amount, ref_no: d.ref_no, pay_cond: d.pay_cond,
+        bank_txn_id: d.bank_txn_id, amount: d.amount, ref_no: d.ref_no, pay_cond: d.pay_cond,
         summary: `保費收款 ${d.policies.join('、')}`.slice(0, 100),
       })),
     });
