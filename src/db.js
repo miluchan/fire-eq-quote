@@ -546,6 +546,51 @@ async function getVoucher(no) {
   return h;
 }
 
+/**
+ * 確認繳費（虛擬收費，單一交易）：已出單＋未繳費 → 帳款檔改已收費、寫收費日期／收費單號／付款狀況，報價單改已繳費
+ * 收費單號 R + 民國年月日 + 4 碼；之後「傳票開立」會依收費日期開收入傳票（借 銀行存款／貸 應收保費）
+ */
+async function payPolicy(quoteNo, payCond) {
+  const check = (q) => {
+    if (!q || q.deleted_at) throw new DbError(404, '查無此報價單號');
+    if (q.status1 !== '已出單' || !q.policy_no) throw new DbError(409, '需先出單才能繳費');
+    if (q.status2 !== '未繳費') throw new DbError(409, `此保單繳費狀態為「${q.status2}」`);
+  };
+  if (!usingDb()) {
+    const q = mem.quotes.get(quoteNo);
+    check(q);
+    const day = taipeiToday();
+    const receiptNo = L.policyNoOf(day, memNextSeq('R', day), 'R');
+    const row = mem.ledger.find((r) => r.ipolicy1 === q.policy_no && r.ftype === 'P');
+    if (!row || row.frcvpay !== 'N') throw new DbError(409, '帳款檔不是未收費狀態，無法繳費');
+    Object.assign(row, { frcvpay: 'P', dpay: day, ipay: receiptNo, fpay_cond: payCond });
+    q.status2 = '已繳費';
+    return { receiptNo, ledger: row, quote: q };
+  }
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [q] } = await client.query(
+      'SELECT * FROM quotes WHERE quote_no = $1 AND deleted_at IS NULL FOR UPDATE', [quoteNo]);
+    check(q);
+    const day = taipeiToday();
+    const receiptNo = await nextPolicyNo(client, 'R', day);
+    const { rows: [ledger] } = await client.query(
+      `UPDATE ao_plyedr_prem SET frcvpay = 'P', dpay = $2, ipay = $3, fpay_cond = $4
+        WHERE ipolicy1 = $1 AND ftype = 'P' AND frcvpay = 'N' RETURNING *`, [q.policy_no, day, receiptNo, payCond]);
+    if (!ledger) throw new DbError(409, '帳款檔不是未收費狀態，無法繳費');
+    const { rows: [quote] } = await client.query(
+      `UPDATE quotes SET status2 = '已繳費', updated_at = now() WHERE quote_no = $1 RETURNING *`, [quoteNo]);
+    await client.query('COMMIT');
+    return { receiptNo, ledger, quote };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 /** 帳款檔清單（可依保單號碼/報價單號/要保人、收支註記、類別型態篩選） */
 async function listLedger({ kw = '', frcvpay = '', ftype = '', limit = 200 } = {}) {
   const k = String(kw).trim();
@@ -582,7 +627,7 @@ async function getLedger(id) {
 
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
-  issuePolicy, issueExternal, listLedger, getLedger,
+  issuePolicy, payPolicy, issueExternal, listLedger, getLedger,
   loginAgent, loginCustomer,
   loadGl, previewVouchers, createVouchers, listVouchers, getVoucher,
 };

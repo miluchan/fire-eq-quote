@@ -203,11 +203,19 @@ const handlers = {
     return ok({ quote: saved, calc: c });
   },
 
-  /** 確認出單：已要保 → 寫入 ao_plyedr_prem、報價單改已出單 */
+  /**
+   * 確認出單：已要保 → 寫入 ao_plyedr_prem、報價單改已出單
+   * 確認繳費（虛擬）：{ action:'pay', quoteNo, payCond: 1 現金 / 2 開票 / 3 匯款 }
+   */
   async issue({ method, body, headers }) {
     need(method, ['POST']);
     const user = requireUser(headers);
     if (!body.quoteNo) throw new HttpError(400, '請先儲存並確認要保');
+    if (body.action === 'pay') {
+      const payCond = String(body.payCond || '');
+      if (!['1', '2', '3'].includes(payCond)) throw new HttpError(400, '請選擇付款方式');
+      return ok(await db.payPolicy(String(body.quoteNo), payCond));
+    }
     const { ref } = await getRef();
     const officer = A.officerOf(user); // 網投客戶 ec9999；業代寫使用代號；保經業代另寫 ibroker
     const r = await db.issuePolicy(String(body.quoteNo),

@@ -161,3 +161,12 @@ table.list tr.total td { border-top: 2px solid #999; font-weight: 700; backgroun
 .vkind.RECEIPT { background: #2b5a8a; }
 
 .badge.who { background: #fff; color: #12315a; border: 1px solid #c9d6e6; }
+
+/* 確認繳費 */
+.modal-box.pay-box { width: min(440px, 94vw); }
+.pay-info { width: 100%; border-collapse: collapse; margin-bottom: 10px; font-size: 14px; }
+.pay-info th { width: 90px; text-align: left; background: var(--label); padding: 6px 8px; border: 1px solid #ccc; }
+.pay-info td { padding: 6px 8px; border: 1px solid #ccc; }
+.pay-info td.amt { font-weight: 700; color: #b00020; }
+.pay-info label { margin-right: 14px; }
+.pay-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }

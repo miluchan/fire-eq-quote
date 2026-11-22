@@ -293,6 +293,9 @@
     const canIssue = Boolean(q && q.status1 === '已要保' && !q.policy_no);
     $('btnIssue').disabled = !canIssue;
     $('btnIssue').title = canIssue ? '' : (q?.policy_no ? '已出單' : '需先確認要保');
+    const canPay = Boolean(q && q.status1 === '已出單' && q.policy_no && q.status2 === '未繳費');
+    $('btnPay').disabled = !canPay;
+    $('btnPay').title = canPay ? '' : (q?.policy_no ? `繳費狀態：${q.status2}` : '需先出單');
   }
 
   /** view：唯讀檢視（查詢或非報價中）；edit/new：可編輯 */
@@ -300,7 +303,7 @@
     mode = m;
     const ro = m === 'view';
     $$('#f input, #f select, #f button').forEach((el) => {
-      if (['quoteNo', 'prevQuoteNo', 'periodMonths', 'btnIssue'].includes(el.id) || el.classList.contains('follow-prop')) return;
+      if (['quoteNo', 'prevQuoteNo', 'periodMonths', 'btnIssue', 'btnPay'].includes(el.id) || el.classList.contains('follow-prop')) return;
       el.disabled = ro;
     });
     $('btnSave').classList.toggle('hidden', ro);
@@ -313,7 +316,7 @@
   async function withBusy(btn, fn) {
     btn.disabled = true;
     try { await fn(); } catch (e) { msg(e.message, false); } finally {
-      if (btn.id === 'btnIssue') renderStatus(current);
+      if (btn.id === 'btnIssue' || btn.id === 'btnPay') renderStatus(current);
       else if (mode !== 'view' || !btn.closest('#f')) btn.disabled = false;
     }
   }
@@ -429,10 +432,12 @@
       if (b) openVoucherDetail(b.dataset.vno).catch((err) => alert(err.message));
     });
     $('btnIssue').addEventListener('click', () => withBusy($('btnIssue'), issuePolicy));
+    $('btnPay').addEventListener('click', openPay);
+    $('payOk').addEventListener('click', () => withBusy($('payOk'), payPolicy));
 
     // 帳款檔
     $$('[data-close]').forEach((b) => b.addEventListener('click', () => $(b.dataset.close).classList.add('hidden')));
-    ['ledgerModal', 'ledgerDetail', 'voucherModal', 'voucherDetail'].forEach((id) => $(id).addEventListener('click', (e) => { if (e.target.id === id) $(id).classList.add('hidden'); }));
+    ['ledgerModal', 'ledgerDetail', 'voucherModal', 'voucherDetail', 'payModal'].forEach((id) => $(id).addEventListener('click', (e) => { if (e.target.id === id) $(id).classList.add('hidden'); }));
     $('lmSearch').addEventListener('click', loadLedger);
     $('lmKw').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLedger(); });
     $('lmFtype').addEventListener('change', loadLedger);
@@ -447,7 +452,7 @@
     $('queryModal').addEventListener('click', (e) => { if (e.target.id === 'queryModal') closeQuery(); });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
-      const open = ['voucherDetail', 'voucherModal', 'ledgerDetail', 'ledgerModal', 'queryModal'].find((id) => !$(id).classList.contains('hidden'));
+      const open = ['payModal', 'voucherDetail', 'voucherModal', 'ledgerDetail', 'ledgerModal', 'queryModal'].find((id) => !$(id).classList.contains('hidden'));
       if (open) $(open).classList.add('hidden');
     });
     $('qmSearch').addEventListener('click', loadList);
@@ -624,6 +629,25 @@
     renderStatus(current);
     setMode('view', `報價單 ${current.quote_no} 已出單，保單號碼 ${r.policyNo}（已出單／${current.status2}）。可於右上「帳款檔查詢」查看帳款資料。`);
     msg(`出單成功，保單號碼 ${r.policyNo}，保費 ${fmt(r.ledger.mprem)} 元已寫入帳款檔`);
+  }
+
+  // ── 確認繳費（虛擬收費）───────────────────────────
+  function openPay() {
+    if (!current || !current.policy_no) return;
+    $('payPolicy').textContent = current.policy_no;
+    $('payName').textContent = (current.insured && current.insured.name) || (current.applicant && current.applicant.name) || '';
+    $('payAmt').textContent = fmt(current.total_premium) + ' 元';
+    $('payModal').classList.remove('hidden');
+  }
+
+  async function payPolicy() {
+    const payCond = document.querySelector('input[name=payCond]:checked').value;
+    const r = await api('/api/issue', { action: 'pay', quoteNo: current.quote_no, payCond });
+    current = r.quote;
+    $('payModal').classList.add('hidden');
+    renderStatus(current);
+    setMode('view', `保單 ${current.policy_no} 已繳費，收費單號 ${r.receiptNo}（已出單／已繳費）。可於右上「傳票開立」開立收入傳票。`);
+    msg(`繳費完成，收費單號 ${r.receiptNo}，保費 ${fmt(r.ledger.mprem)} 元`);
   }
 
   // ── 帳款檔查詢 ───────────────────────────────────

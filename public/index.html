@@ -250,6 +250,7 @@
     <button type="button" id="btnSave">儲存報價單</button>
     <button type="button" id="btnConfirm" class="primary">確認要保</button>
     <button type="button" id="btnIssue" class="issue" disabled title="需先確認要保">確認出單</button>
+    <button type="button" id="btnPay" class="issue" disabled title="需先出單">確認繳費</button>
   </div>
 </form>
 
@@ -322,6 +323,33 @@
         <thead><tr><th>序號</th><th>欄位</th><th>中文名稱</th><th>資料型別</th><th>內容</th></tr></thead>
         <tbody id="ldBody"></tbody>
       </table>
+    </div>
+  </div>
+</div>
+
+<!-- ═════════════ 確認繳費（虛擬收費） ═════════════ -->
+<div id="payModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="payTitle">
+  <div class="modal-box pay-box">
+    <div class="modal-head">
+      <span id="payTitle">確認繳費（模擬收費）</span>
+      <button type="button" class="modal-x" data-close="payModal" aria-label="關閉">✕</button>
+    </div>
+    <div class="modal-body">
+      <table class="pay-info">
+        <tr><th>保單號碼</th><td id="payPolicy"></td></tr>
+        <tr><th>被保險人</th><td id="payName"></td></tr>
+        <tr><th>應繳保費</th><td id="payAmt" class="amt"></td></tr>
+        <tr><th>付款方式</th><td>
+          <label><input type="radio" name="payCond" value="3" checked> 匯款</label>
+          <label><input type="radio" name="payCond" value="1"> 現金</label>
+          <label><input type="radio" name="payCond" value="2"> 開票</label>
+        </td></tr>
+      </table>
+      <p class="muted">模擬收費：按下後帳款檔改為「已收費」、收費日期為今天，並產生收費單號；之後可於「傳票開立」開立收入傳票（借 銀行存款）。</p>
+      <div class="pay-actions">
+        <button type="button" data-close="payModal">取消</button>
+        <button type="button" id="payOk" class="issue">確認收費</button>
+      </div>
     </div>
   </div>
 </div>
