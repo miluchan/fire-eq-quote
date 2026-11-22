@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 /**
  * 資料存取層
  * - 有 DATABASE_URL（Vercel × Neon 整合會自動注入）：連 Neon PostgreSQL
@@ -338,6 +339,71 @@ async function issueExternal({ source, extRef, items }, build) {
   }
 }
 
+// ═════════ 系統帳號 ═════════
+const A = require('./auth');
+const memHash = (pw, salt = crypto.randomBytes(8).toString('hex')) => `${salt}$${crypto.scryptSync(String(pw), salt, 32).toString('hex')}`;
+const memCheck = (pw, h) => { const [salt] = String(h).split('$'); return memHash(pw, salt) === h; };
+function memUsers() {
+  if (!mem.users) { // 本機記憶體模式的測試帳號（密碼 12345678）
+    mem.users = [
+      { id: 1, user_type: 'E', user_code: 'E00001', user_name: '測試公司業代', pwd_hash: memHash('12345678'), active: true, fail_count: 0, locked_until: null },
+      { id: 2, user_type: 'B', user_code: 'B00001', user_name: '測試保經業代', pwd_hash: memHash('12345678'), active: true, fail_count: 0, locked_until: null },
+    ];
+  }
+  return mem.users;
+}
+
+/**
+ * 業代登入：代號＋密碼；連續錯誤 MAX_FAILS 次鎖定 LOCK_MINUTES 分鐘
+ * 回傳 { user } 或 { error }
+ */
+async function loginAgent(type, code, password) {
+  const fail = { error: '使用代號或密碼錯誤' };
+  if (!usingDb()) {
+    const u = memUsers().find((x) => x.user_type === type && x.user_code.toUpperCase() === code.toUpperCase());
+    if (!u || !u.active) return fail;
+    if (u.locked_until && u.locked_until > Date.now()) return { error: `密碼錯誤次數過多，已鎖定 ${A.LOCK_MINUTES} 分鐘` };
+    if (!memCheck(password, u.pwd_hash)) {
+      u.fail_count += 1;
+      if (u.fail_count >= A.MAX_FAILS) { u.locked_until = Date.now() + A.LOCK_MINUTES * 60000; u.fail_count = 0; }
+      return fail;
+    }
+    u.fail_count = 0; u.locked_until = null; u.last_login_at = new Date().toISOString();
+    return { user: { user_type: u.user_type, user_code: u.user_code, user_name: u.user_name } };
+  }
+  const [u] = await q(
+    `SELECT id, user_type, user_code, user_name, active, (locked_until > now()) AS locked,
+            (pwd_hash = crypt($3, pwd_hash)) AS pw_ok
+       FROM sys_users WHERE user_type = $1 AND upper(user_code) = upper($2)`, [type, code, password]);
+  if (!u || !u.active) return fail;
+  if (u.locked) return { error: `密碼錯誤次數過多，已鎖定 ${A.LOCK_MINUTES} 分鐘` };
+  if (!u.pw_ok) {
+    await q(`UPDATE sys_users SET
+               locked_until = CASE WHEN fail_count + 1 >= $2 THEN now() + make_interval(mins => $3) ELSE locked_until END,
+               fail_count   = CASE WHEN fail_count + 1 >= $2 THEN 0 ELSE fail_count + 1 END
+             WHERE id = $1`, [u.id, A.MAX_FAILS, A.LOCK_MINUTES]);
+    return fail;
+  }
+  await q('UPDATE sys_users SET fail_count = 0, locked_until = NULL, last_login_at = now() WHERE id = $1', [u.id]);
+  return { user: { user_type: u.user_type, user_code: u.user_code, user_name: u.user_name } };
+}
+
+/** 網投客戶登入：首次登入自動建檔（只存身分證 HMAC） */
+async function loginCustomer(code, idHmac) {
+  if (!usingDb()) {
+    let u = memUsers().find((x) => x.user_type === 'C' && x.id_hmac === idHmac);
+    if (!u) { u = { id: memUsers().length + 1, user_type: 'C', user_code: code, user_name: '', id_hmac: idHmac, active: true }; mem.users.push(u); }
+    if (!u.active) return { error: '此帳號已停用' };
+    return { user: { user_type: 'C', user_code: u.user_code, user_name: u.user_name } };
+  }
+  const [u] = await q(
+    `INSERT INTO sys_users (user_type, user_code, id_hmac, last_login_at) VALUES ('C', $1, $2, now())
+     ON CONFLICT (id_hmac) WHERE user_type = 'C' DO UPDATE SET last_login_at = now()
+     RETURNING user_type, user_code, user_name, active`, [code, idHmac]);
+  if (!u.active) return { error: '此帳號已停用' };
+  return { user: u };
+}
+
 // ═════════ 傳票 ═════════
 const V = require('./voucher');
 
@@ -407,6 +473,9 @@ async function createVouchers(from, to) {
       v.voucher_no = L.policyNoOf(v.vdate, memNextSeq('V', v.vdate), 'V');
       mem.vouchers.push({ ...v, created_at: new Date().toISOString(), status: '已開立' });
       v.ledgerIds.forEach((id) => mem.voucherSrc.add(`${id}|${v.vtype}`));
+      if (v.vtype === 'ISSUE') {
+        for (const row of mem.ledger) if (v.ledgerIds.includes(row.id)) Object.assign(row, { iacc: v.voucher_no, dacc: taipeiToday() });
+      }
     }
     return r;
   }
@@ -432,6 +501,10 @@ async function createVouchers(from, to) {
       await client.query(
         `INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no)
          SELECT unnest($1::bigint[]), $2, $3`, [v.ledgerIds, v.vtype, v.voucher_no]);
+      if (v.vtype === 'ISSUE') { // 帳款檔回寫立帳製票號碼、立帳日期（開立傳票當天）
+        await client.query('UPDATE ao_plyedr_prem SET iacc = $1, dacc = $2 WHERE id = ANY($3::bigint[])',
+          [v.voucher_no, taipeiToday(), v.ledgerIds]);
+      }
     }
     await client.query('COMMIT');
     return r;
@@ -510,5 +583,6 @@ async function getLedger(id) {
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
   issuePolicy, issueExternal, listLedger, getLedger,
+  loginAgent, loginCustomer,
   loadGl, previewVouchers, createVouchers, listVouchers, getVoucher,
 };

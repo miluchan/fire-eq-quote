@@ -8,6 +8,7 @@ const SCHEMA = require('./schema');
 const { buildSeedSql } = require('./seed');
 const { LEDGER_FIELDS, EXT_KINDS, toIsoDate, buildPolicyLedger, buildExternalLedger } = require('./ledger');
 const crypto = require('crypto');
+const A = require('./auth');
 
 // 參考資料快取：Serverless 實例存活期間沿用，60 秒後重新讀 DB（改費率後最多 1 分鐘生效）
 let cache = null;
@@ -25,6 +26,14 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 const ok = (data) => ({ status: 200, data });
+
+/** 需登入；staffOnly = 只限業代（公司業代、保經業代） */
+function requireUser(headers, staffOnly) {
+  const u = A.currentUser(headers);
+  if (!u) throw new HttpError(401, '請先登入');
+  if (staffOnly && u.t === 'C') throw new HttpError(403, '此功能限業代使用');
+  return u;
+}
 const need = (method, allowed) => {
   if (!allowed.includes(method)) throw new HttpError(405, `不支援 ${method}`);
 };
@@ -109,8 +118,10 @@ const handlers = {
     return ok(P.calcAny(ref, toCalcInput(body)));
   },
 
-  async quotes({ method, query, body }) {
+  async quotes({ method, query, body, headers }) {
     need(method, ['GET', 'POST', 'DELETE']);
+    const user = requireUser(headers);
+    if (method === 'GET' && !query.no && user.t === 'C') throw new HttpError(403, '此功能限業代使用');
 
     if (method === 'GET') {
       if (query.q) { // 載入前期資料
@@ -193,11 +204,14 @@ const handlers = {
   },
 
   /** 確認出單：已要保 → 寫入 ao_plyedr_prem、報價單改已出單 */
-  async issue({ method, body }) {
+  async issue({ method, body, headers }) {
     need(method, ['POST']);
+    const user = requireUser(headers);
     if (!body.quoteNo) throw new HttpError(400, '請先儲存並確認要保');
     const { ref } = await getRef();
-    const r = await db.issuePolicy(String(body.quoteNo), (q, policyNo, day) => buildPolicyLedger(q, policyNo, day, ref.zips));
+    const officer = A.officerOf(user); // 網投客戶 ec9999；業代寫使用代號；保經業代另寫 ibroker
+    const r = await db.issuePolicy(String(body.quoteNo),
+      (q, policyNo, day) => ({ ...buildPolicyLedger(q, policyNo, day, ref.zips), ...officer }));
     return ok(r);
   },
 
@@ -229,20 +243,64 @@ const handlers = {
       if (!toIsoDate(it.start) || !toIsoDate(it.end)) throw new HttpError(400, `${it.kind} 保險期間格式錯誤`);
     }
     const info = { insuredName: body.insuredName, mailAddr: body.mailAddr, paid: Boolean(body.paid) };
+    // 從 Menu 進入網投的業代會帶代碼憑證；沒有或無效 → 網投 ec9999
+    const officer = A.officerOf(A.verifySso(body.agentToken));
     const r = await db.issueExternal({ source, extRef, items },
-      (it, policyNo, day) => buildExternalLedger(it, policyNo, day, info));
+      (it, policyNo, day) => ({ ...buildExternalLedger(it, policyNo, day, info), ...officer }));
     return ok({ ok: true, ...r });
   },
 
   /** 帳款檔查詢：?id= 內容；否則清單（kw / frcvpay / ftype） */
-  async ledger({ method, query }) {
+  async ledger({ method, query, headers }) {
     need(method, ['GET']);
+    requireUser(headers, true);
     if (query.id) {
       const row = await db.getLedger(query.id);
       if (!row) throw new HttpError(404, '查無此帳款資料');
       return ok(row);
     }
     return ok(await db.listLedger({ kw: query.kw || '', frcvpay: query.frcvpay || '', ftype: query.ftype || '' }));
+  },
+
+  /**
+   * 登入 /api/auth
+   * GET  ?captcha=1                 機器人驗證碼（圖片＋憑證）
+   * GET  ?me=1                      目前登入者（未登入 401）
+   * GET  ?sso=1                     跨系統代碼憑證（Menu 帶到汽車險網投）
+   * POST { action:'login', type, code, password, captcha, captchaToken }
+   * POST { action:'logout' }
+   */
+  async auth({ method, query, body, headers }) {
+    need(method, ['GET', 'POST']);
+    const me = (u) => ({ type: u.t, typeName: A.USER_TYPES[u.t], code: u.c, name: u.n || '' });
+    if (method === 'GET') {
+      if (query.captcha) return ok(A.newCaptcha());
+      const u = requireUser(headers);
+      if (query.sso) return ok({ token: A.ssoToken(u) });
+      return ok(me(u));
+    }
+    if (body.action === 'logout') return { status: 200, data: { ok: true }, headers: { 'Set-Cookie': A.clearCookie(headers) } };
+    if (body.action !== 'login') throw new HttpError(400, '不支援的動作');
+
+    const type = String(body.type || '');
+    const code = String(body.code || '').trim().toUpperCase();
+    const password = String(body.password || '').trim();
+    if (!A.USER_TYPES[type]) throw new HttpError(400, '請選擇身份別');
+    if (!A.checkCaptcha(body.captchaToken, String(body.captcha || '').trim())) throw new HttpError(400, '驗證碼錯誤或已逾時，請重新輸入');
+    let r;
+    if (type === 'C') {
+      if (!/^[A-Z][0-9A-D]$/.test(code) || !/^\d{8}$/.test(password) || !validId(code + password)) {
+        throw new HttpError(401, '身分證號碼錯誤：使用代號請輸入前 2 碼、密碼請輸入後 8 碼');
+      }
+      r = await db.loginCustomer(code, A.idHmac(code + password));
+    } else {
+      if (!/^[A-Z0-9]{6}$/.test(code)) throw new HttpError(400, '使用代號為 6 碼英數字');
+      if (password.length !== 8) throw new HttpError(400, '密碼為 8 碼');
+      r = await db.loginAgent(type, code, password);
+    }
+    if (r.error) throw new HttpError(401, r.error);
+    const u = { t: r.user.user_type, c: r.user.user_code, n: r.user.user_name };
+    return { status: 200, data: { ok: true, user: me(u) }, headers: { 'Set-Cookie': A.sessionCookie(r.user, headers) } };
   },
 
   /**
@@ -254,8 +312,9 @@ const handlers = {
    * POST { action:'create', from, to }  傳票開立
    * 日期可用民國 7 碼（1151121）或 YYYY-MM-DD；出單立帳依出單日、收費沖銷依繳費日
    */
-  async vouchers({ method, query, body }) {
+  async vouchers({ method, query, body, headers }) {
     need(method, ['GET', 'POST']);
+    requireUser(headers, true);
     const range = (src) => {
       const from = toIsoDate(src.from);
       const to = toIsoDate(src.to || src.from);
@@ -313,7 +372,7 @@ async function run(name, { method, query = {}, body = {}, headers = {} }) {
     if (!h) throw new HttpError(404, 'API not found');
     return await h({ method, query, body: body || {}, headers: headers || {} });
   } catch (e) {
-    if (e.status) return { status: e.status, data: { error: e.message } };
+    if (e.status) return { status: e.status, data: { error: e.message } }; // 含 auth 的 503（未設定金鑰）
     if (e.code) { // PostgreSQL 錯誤
       console.error(e);
       return { status: 500, data: { error: `資料庫錯誤：${e.message}` } };
@@ -330,6 +389,7 @@ function vercel(name) {
     if (typeof body === 'string') { try { body = JSON.parse(body); } catch (_) { body = {}; } }
     const r = await run(name, { method: req.method, query: req.query || {}, body, headers: req.headers || {} });
     res.setHeader('Cache-Control', 'no-store');
+    for (const [k, v] of Object.entries(r.headers || {})) res.setHeader(k, v);
     res.status(r.status).json(r.data);
   };
 }

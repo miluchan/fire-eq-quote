@@ -24,6 +24,7 @@
     };
     const res = await fetch(path, opt);
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401) { toLogin(); throw new Error('請先登入'); }
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     return data;
   }
@@ -83,7 +84,20 @@
   const defaultOpt = (code) => (covOptions(code).find((o) => o.is_default) || covOptions(code)[0] || {}).value;
 
   // ── 初始化 ───────────────────────────────────────
+  const toLogin = () => location.replace('/login?next=' + encodeURIComponent(location.pathname));
+
   async function init() {
+    // 未登入 → 登入頁；網投客戶不顯示帳款檔、傳票、報價單查詢（限業代）
+    const me = await api('/api/auth?me=1');
+    $('whoBadge').textContent = `${me.typeName} ${me.code}${me.name ? ' ' + me.name : ''}`;
+    if (me.type === 'C') ['btnLedger', 'btnVoucher', 'btnQuery'].forEach((id) => { $(id).hidden = true; });
+    document.documentElement.classList.remove('auth-pending');
+    $('btnMenu').addEventListener('click', () => { location.href = '/menu'; });
+    $('btnLogout').addEventListener('click', async () => {
+      await api('/api/auth', { action: 'logout' }).catch(() => {});
+      location.replace('/login');
+    });
+
     const [ref, health] = await Promise.all([api('/api/refdata'), api('/api/health')]);
     REF = ref;
     const badge = $('dbBadge');

@@ -181,6 +181,7 @@ npm test
 | `policy_no_seq` | 保單號碼每日流水號，依字首分開編（PF 住火、CC 強制車險、AC 任意車險；字首 + 民國年月日 + 4 碼，例 PF11511160001、CC11511180001） |
 | `policy_seq` | 舊版住火流水號（已轉入 policy_no_seq 的 PF，保留不刪） |
 | `ext_policy_issue` | 外部系統出單對照（來源 + 外部單號 + 保單種類 → 保單號碼），重送時回傳原保單號、不重複出單 |
+| `sys_users` | 系統帳號：E 公司業代、B 保經業代（需先建檔，密碼 bcrypt）、C 網投客戶（首次登入自動建檔，只存身分證 HMAC） |
 | `gl_accounts` | 會計科目（範例科目表，可直接在 DB 修改名稱、新增科目） |
 | `gl_account_map` | 共用科目對照：AR 應收保費、BANK 銀行存款、TAX 應付營業稅 |
 | `gl_premium_map` | 保單字軌 → 保費收入科目、營業稅率（PF 5%、CC 0%、AC 5%；新增險種加一筆） |
@@ -208,6 +209,8 @@ npm test
 | GET | `/api/ledger?kw=&ftype=&frcvpay=` | 帳款檔清單 |
 | GET | `/api/ledger?id=` | 帳款檔內容 |
 | POST | `/api/external` | 外部系統出單（汽車險網投），需 header `x-api-key` = 環境變數 `LEDGER_API_KEY`，見下方 |
+| GET | `/api/auth?captcha=1` / `?me=1` / `?sso=1` | 驗證碼／目前登入者／跨系統業代憑證 |
+| POST | `/api/auth` | `{action:'login', type, code, password, captcha, captchaToken}`、`{action:'logout'}` |
 | GET | `/api/vouchers?preview=1&from=&to=` | 傳票預覽（不寫入） |
 | POST | `/api/vouchers` | `{action:'create', from, to}` 傳票開立 |
 | GET | `/api/vouchers?from=&to=` / `?no=` | 已開傳票清單／傳票內容 |
@@ -258,6 +261,40 @@ npm test
 - 營業稅為保費內含：稅額 = 保費 × 稅率 ÷ (1 + 稅率)，逐張四捨五入後彙總
 - 強制汽車責任保險（CC）不列入營業稅銷售額，稅率 0
 - 字軌未設定在 `gl_premium_map` 的帳款不開立，畫面會列出原因
+
+### 登入與功能選單
+
+- 登入頁 `/login`、功能選單 `/menu`；報價頁 `/` 未登入會導回登入頁（登入 12 小時有效）
+- 身份別：公司業代、保經業代（使用代號 6 碼＋密碼 8 碼）；網投客戶（代號＝身分證前 2 碼、密碼＝身分證後 8 碼）
+- 機器人驗證碼 4 位數字；業代密碼連續錯 5 次鎖定 15 分鐘
+- 帳款檔、傳票、報價單查詢限業代使用
+- Vercel 環境變數 **AUTH_SECRET**（自訂亂碼）；未設定時沿用 LEDGER_API_KEY
+- 選單連結在 `public/menu.html` 最上方 `MENU`，網址變動改那裡
+
+出單寫入帳款檔 ao_plyedr_prem：
+
+| 登入身份 | iofficer 經辦人 | ibroker 經紀人 |
+|---|---|---|
+| 網投客戶、未從選單進入的汽車險網投 | ec9999 | 空白 |
+| 公司業代 | 使用代號 | 空白 |
+| 保經業代 | 使用代號 | 使用代號 |
+
+從選單進入汽車險網投時，網址會帶一張業代憑證（`?sso=`），網投出單時原樣送回，住火系統驗證後寫入。
+
+傳票開立時，出單立帳傳票回寫帳款檔 **iacc**＝傳票號碼、**dacc**＝開立傳票日。
+
+**業代建檔（Neon → SQL Editor）**
+
+```sql
+-- 新增公司業代（保經業代把 'E' 改成 'B'）
+INSERT INTO sys_users (user_type, user_code, user_name, pwd_hash)
+VALUES ('E', 'E00001', '王小明', crypt('12345678', gen_salt('bf')));
+
+UPDATE sys_users SET pwd_hash = crypt('新的8碼密碼', gen_salt('bf')) WHERE user_code = 'E00001';  -- 改密碼
+UPDATE sys_users SET fail_count = 0, locked_until = NULL WHERE user_code = 'E00001';             -- 解除鎖定
+UPDATE sys_users SET active = false WHERE user_code = 'E00001';                                 -- 停用
+SELECT user_type, user_code, user_name, active, last_login_at FROM sys_users ORDER BY user_type, user_code;
+```
 
 ## 五、修改費率
 

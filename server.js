@@ -12,7 +12,7 @@ const db = require('./src/db');
 
 const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC = path.join(__dirname, 'public');
-const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+const MIME = { '.svg': 'image/svg+xml', '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -32,10 +32,11 @@ http.createServer(async (req, res) => {
       body: req.method === 'POST' ? await readBody(req) : {},
       headers: req.headers,
     });
-    res.writeHead(r.status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(r.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(r.headers || {}) });
     return res.end(JSON.stringify(r.data));
   }
-  const file = path.join(PUBLIC, url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname));
+  let file = path.join(PUBLIC, url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname));
+  if (!path.extname(file) && fs.existsSync(file + '.html')) file += '.html'; // 同 Vercel cleanUrls：/login → login.html
   if (!file.startsWith(PUBLIC) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
     res.writeHead(404); return res.end('Not found');
   }

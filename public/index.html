@@ -6,6 +6,8 @@
 <title>住火地震暨居家綜合保險 報價系統</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/style.css">
+<style>html.auth-pending body { visibility: hidden; }</style>
+<script>document.documentElement.classList.add('auth-pending');</script>
 </head>
 <body>
 
@@ -14,11 +16,14 @@
   <h1>住火地震暨居家綜合保險</h1>
   <div class="top-actions">
     <span id="dbBadge" class="badge"></span>
+    <span id="whoBadge" class="badge who"></span>
     <button type="button" id="btnClear">清除畫面</button>
     <button type="button" id="btnQuery">查詢報價單</button>
     <button type="button" id="btnPrint">列印報價單</button>
     <button type="button" id="btnLedger">帳款檔查詢</button>
     <button type="button" id="btnVoucher">傳票開立</button>
+    <button type="button" id="btnMenu">回選單</button>
+    <button type="button" id="btnLogout">登出</button>
   </div>
 </header>
 

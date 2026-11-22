@@ -159,3 +159,5 @@ table.list td.r, table.list th.r { text-align: right; }
 table.list tr.total td { border-top: 2px solid #999; font-weight: 700; background: #f6f6f6; }
 .vkind { padding: 1px 8px; border-radius: 3px; color: #fff; background: #5a6b2b; }
 .vkind.RECEIPT { background: #2b5a8a; }
+
+.badge.who { background: #fff; color: #12315a; border: 1px solid #c9d6e6; }

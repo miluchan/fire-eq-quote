@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>藍天產險｜產險系統登入</title>
+<link rel="stylesheet" href="/portal.css">
+</head>
+<body class="portal">
+<main class="login-wrap">
+  <form id="loginForm" class="login-card" autocomplete="off" novalidate>
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"></div>
+      <div>
+        <div class="brand-name">藍天產物保險</div>
+        <div class="brand-sub">產險系統登入</div>
+      </div>
+    </div>
+
+    <fieldset class="types">
+      <legend>身份別</legend>
+      <label><input type="radio" name="type" value="E" checked> 公司業代</label>
+      <label><input type="radio" name="type" value="B"> 保經業代</label>
+      <label><input type="radio" name="type" value="C"> 網投客戶</label>
+    </fieldset>
+
+    <label class="field">
+      <span>使用代號</span>
+      <input id="code" maxlength="6" autocapitalize="characters" spellcheck="false" required>
+      <small id="codeHint">6 碼英數字</small>
+    </label>
+
+    <label class="field">
+      <span>密碼</span>
+      <input id="password" type="password" maxlength="8" required>
+      <small id="pwHint">8 碼</small>
+    </label>
+
+    <div class="field">
+      <span>機器人驗證碼</span>
+      <div class="captcha-row">
+        <input id="captcha" maxlength="4" inputmode="numeric" pattern="\d{4}" placeholder="4 位數字" required>
+        <img id="captchaImg" alt="驗證碼圖片" width="130" height="44">
+        <button type="button" id="captchaRefresh" class="link" aria-label="換一張驗證碼">換一張</button>
+      </div>
+    </div>
+
+    <p id="err" class="err" role="alert"></p>
+    <button type="submit" id="btnLogin" class="btn-login">登入</button>
+  </form>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let capToken = '';
+  const typeOf = () => document.querySelector('input[name=type]:checked').value;
+
+  function applyType() {
+    const c = typeOf() === 'C';
+    $('code').maxLength = c ? 2 : 6;
+    $('codeHint').textContent = c ? '身分證字號前 2 碼（例 A1）' : '6 碼英數字';
+    $('pwHint').textContent = c ? '身分證字號後 8 碼' : '8 碼';
+    $('password').inputMode = c ? 'numeric' : 'text';
+    $('code').value = $('code').value.slice(0, $('code').maxLength);
+  }
+
+  async function loadCaptcha() {
+    $('captcha').value = '';
+    try {
+      const r = await fetch('/api/auth?captcha=1', { cache: 'no-store' }).then((x) => x.json());
+      capToken = r.token; $('captchaImg').src = r.image;
+    } catch (_) { $('err').textContent = '驗證碼載入失敗，請重新整理'; }
+  }
+
+  document.querySelectorAll('input[name=type]').forEach((el) => el.addEventListener('change', applyType));
+  $('code').addEventListener('input', () => { $('code').value = $('code').value.toUpperCase().replace(/[^A-Z0-9]/g, ''); });
+  $('captcha').addEventListener('input', () => { $('captcha').value = $('captcha').value.replace(/\D/g, ''); });
+  $('captchaRefresh').addEventListener('click', loadCaptcha);
+
+  $('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const c = typeOf() === 'C';
+    const code = $('code').value.trim(), password = $('password').value.trim(), captcha = $('captcha').value.trim();
+    const bad = c ? (code.length !== 2 ? '請輸入身分證字號前 2 碼' : !/^\d{8}$/.test(password) ? '請輸入身分證字號後 8 碼' : '')
+                  : (code.length !== 6 ? '使用代號為 6 碼' : password.length !== 8 ? '密碼為 8 碼' : '');
+    if (bad || !/^\d{4}$/.test(captcha)) { $('err').textContent = bad || '請輸入 4 位數驗證碼'; return; }
+    $('btnLogin').disabled = true; $('err').textContent = '';
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'login', type: typeOf(), code, password, captcha, captchaToken: capToken }),
+      });
+      const r = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(r.error || '登入失敗');
+      const next = new URLSearchParams(location.search).get('next');
+      location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : '/menu';
+    } catch (err) {
+      $('err').textContent = err.message;
+      $('password').value = '';
+      loadCaptcha();
+    } finally {
+      $('btnLogin').disabled = false;
+    }
+  });
+
+  applyType();
+  loadCaptcha();
+})();
+</script>
+</body>
+</html>
