@@ -131,7 +131,8 @@ INSERT INTO gl_accounts (code, name, category, dc) VALUES
   ('2131', '應付營業稅',                   '負債', 'C'),
   ('4111', '保費收入－火災保險',           '收入', 'C'),
   ('4121', '保費收入－強制汽車責任保險',   '收入', 'C'),
-  ('4122', '保費收入－任意汽車保險',       '收入', 'C')
+  ('4122', '保費收入－任意汽車保險',       '收入', 'C'),
+  ('4131', '保費收入－旅行平安保險',       '收入', 'C')
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO gl_account_map (map_key, account_code, note) VALUES
@@ -147,7 +148,8 @@ ON CONFLICT (bank_code) DO NOTHING;
 INSERT INTO gl_premium_map (prefix, label, revenue_code, tax_rate) VALUES
   ('PF', '住宅火災保險',         '4111', 0.05),
   ('CC', '強制汽車責任保險',     '4121', 0),
-  ('AC', '任意汽車保險',         '4122', 0.05)
+  ('AC', '任意汽車保險',         '4122', 0.05),
+  ('TA', '旅行平安保險',         '4131', 0.05)
 ON CONFLICT (prefix) DO NOTHING;
 `;
 
@@ -160,12 +162,14 @@ const DEFAULT_GL = {
     { code: '4111', name: '保費收入－火災保險', category: '收入', dc: 'C' },
     { code: '4121', name: '保費收入－強制汽車責任保險', category: '收入', dc: 'C' },
     { code: '4122', name: '保費收入－任意汽車保險', category: '收入', dc: 'C' },
+    { code: '4131', name: '保費收入－旅行平安保險', category: '收入', dc: 'C' },
   ],
   map: { AR: '1151', BANK: '1113', TAX: '2131' },
   premium: {
     PF: { label: '住宅火災保險', revenue_code: '4111', tax_rate: 0.05 },
     CC: { label: '強制汽車責任保險', revenue_code: '4121', tax_rate: 0 },
     AC: { label: '任意汽車保險', revenue_code: '4122', tax_rate: 0.05 },
+    TA: { label: '旅行平安保險', revenue_code: '4131', tax_rate: 0.05 },
   },
 };
 

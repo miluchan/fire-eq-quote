@@ -309,7 +309,7 @@ async function issueExternal({ source, extRef, items, payment }, build) {
     let receipt = null;
     if (payment && newIds.length) {
       const amount = mem.ledger.filter((r) => newIds.includes(r.id)).reduce((t, r) => t + Number(r.mprem_nt), 0);
-      receipt = memReceiveAndApply({ ...payment, day, source, refNo: extRef, amount, ledgerIds: newIds });
+      receipt = memReceiveAndApply({ ...payment, day: payment.day || day, source, refNo: extRef, amount, ledgerIds: newIds });
     }
     return { day, policies, receipt };
   }
@@ -342,7 +342,7 @@ async function issueExternal({ source, extRef, items, payment }, build) {
     }
     // 已線上繳費：金流入帳 → 暫收 → 沖銷（強制＋任意共用一張收費單號）
     const receipt = payment && newIds.length
-      ? await receiveAndApply(client, { ...payment, day: d.day, source, refNo: extRef, amount, ledgerIds: newIds })
+      ? await receiveAndApply(client, { ...payment, day: payment.day || d.day, source, refNo: extRef, amount, ledgerIds: newIds })
       : null;
     await client.query('COMMIT');
     return { day: d.day, policies, receipt };

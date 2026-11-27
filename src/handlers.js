@@ -255,7 +255,14 @@ const handlers = {
     const PAY_COND = { cash: '1', check: '2', bank: '3', card: '4', jkopay: '5' };
     // 出單時帳款一律先未收費；已線上繳費者在同一交易內：金流入帳 → 暫收 → 沖銷 → 壓已收費、立銀行存款檔
     const info = { insuredName: body.insuredName, mailAddr: body.mailAddr, paid: false };
-    const payment = body.paid ? { payCond: PAY_COND[body.payMethod] || '', payer: body.insuredName } : null;
+    // paidDate：實際繳費日（例：旅遊網投先繳費、之後才出單），不可晚於今天；未給則為出單日
+    let paidDay = null;
+    if (body.paid && body.paidDate) {
+      paidDay = toIsoDate(body.paidDate);
+      const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      if (!paidDay || paidDay > today) throw new HttpError(400, 'paidDate 格式錯誤或晚於今天');
+    }
+    const payment = body.paid ? { payCond: PAY_COND[body.payMethod] || '', payer: body.insuredName, day: paidDay } : null;
     // 從 Menu 進入網投的業代會帶代碼憑證；沒有或無效 → 網投 ec9999
     const officer = A.officerOf(A.verifySso(body.agentToken));
     const r = await db.issueExternal({ source, extRef, items, payment },

@@ -136,6 +136,7 @@ const policyNoOf = (day, n, prefix = 'PF') => `${prefix}${rocCompact(day)}${Stri
 const EXT_KINDS = {
   CC: { insure_type: 'C', label: '汽車強制險' },
   AC: { insure_type: 'C', label: '汽車任意險' },
+  TA: { insure_type: 'T', label: '旅行平安保險' },
 };
 
 /** 日期轉 'YYYY-MM-DD'：接受西元 'YYYY-MM-DD' 或民國 'YYYMMDD'（例 1151118） */
