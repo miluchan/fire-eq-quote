@@ -287,6 +287,7 @@ const handlers = {
    * GET  ?captcha=1                 機器人驗證碼（圖片＋憑證）
    * GET  ?me=1                      目前登入者（未登入 401）
    * GET  ?sso=1                     跨系統代碼憑證（Menu 帶到汽車險網投）
+   * GET  ?verify=憑證               其他系統驗證憑證 → 登入者身份（不需登入）
    * POST { action:'login', type, code, password, captcha, captchaToken }
    * POST { action:'logout' }
    */
@@ -295,6 +296,12 @@ const handlers = {
     const me = (u) => ({ type: u.t, typeName: A.USER_TYPES[u.t], code: u.c, name: u.n || '' });
     if (method === 'GET') {
       if (query.captcha) return ok(A.newCaptcha());
+      // 其他系統（旅遊險、理賠）驗證從選單帶過去的憑證，取得登入者身份（統一由住火系統登入）
+      if (query.verify) {
+        const u = A.verifySso(String(query.verify));
+        if (!u) throw new HttpError(401, '登入憑證無效或已逾時，請由產險系統選單重新進入');
+        return ok({ type: u.t, typeName: A.USER_TYPES[u.t], code: u.c, exp: u.exp });
+      }
       const u = requireUser(headers);
       if (query.sso) return ok({ token: A.ssoToken(u) });
       return ok(me(u));
