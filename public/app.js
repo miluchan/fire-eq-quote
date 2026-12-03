@@ -435,6 +435,7 @@
     $('vmList').addEventListener('click', () => withBusy($('vmList'), listVouchers));
     $('vmBank').addEventListener('click', () => withBusy($('vmBank'), listBank));
     $('vmSusp').addEventListener('click', () => withBusy($('vmSusp'), listSuspense));
+    $('vmClaims').addEventListener('click', () => withBusy($('vmClaims'), listClaims));
     $('vmBody').addEventListener('click', (e) => {
       const b = e.target.closest('button[data-vno]');
       if (b) openVoucherDetail(b.dataset.vno).catch((err) => alert(err.message));
@@ -851,6 +852,23 @@
           <td>${esc(r.payer)}</td><td>${esc(PAY_COND[String(r.pay_cond).trim()] || '')}</td><td class="r">${fmt(r.amount)}</td>
           <td><span class="tag s2">${esc(r.status)}</span></td>
           <td>${r.voucher_no ? `<button type="button" data-vno="${esc(r.voucher_no)}">${esc(r.voucher_no)}</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '';
+    } catch (e) { vNote(e.message, true); }
+  }
+
+  const KIND_NAME = { 5111: '強制險', 5112: '任意險' };
+  const STL_STA = { N: '未審', F: '審過', S: '彙計', P: '支付', C: '理賠退件' };
+  async function listClaims() {
+    try {
+      const { from, to } = vRange();
+      const rows = await api(`/api/vouchers?claims=1&from=${from}&to=${to}`);
+      vNote(`理賠帳款檔（賠案日 ${from} ～ ${to}）共 ${rows.length} 件`);
+      $('vmBody').innerHTML = rows.length ? `<table class="list"><thead><tr>
+          <th>賠款號碼</th><th>賠案日</th><th>受理號碼</th><th>保單號碼</th><th>險類明細</th><th class="r">賠款金額</th><th>賠案狀態</th><th>說明</th><th>立帳傳票</th>
+        </tr></thead><tbody>${rows.map((r) => `<tr>
+          <td><b>${esc(r.iclose)}</b></td><td>${rocCompact(r.dclose)}</td><td>${esc(r.iclaim)}</td><td>${esc(r.ipolicy1)}</td>
+          <td>${(r.details || []).map((d) => `${esc(KIND_NAME[String(d.insure_kind).trim()] || d.insure_kind)} ${fmt(d.mstl_nt)}`).join('<br>')}</td>
+          <td class="r">${fmt(r.mstl_sum_nt)}</td><td>${esc(STL_STA[String(r.fstl_sta).trim()] || r.fstl_sta)}</td><td>${esc(r.cprocess)}</td>
+          <td>${String(r.iacc || '').trim() ? `<button type="button" data-vno="${esc(String(r.iacc).trim())}">${esc(String(r.iacc).trim())}</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '';
     } catch (e) { vNote(e.message, true); }
   }
 

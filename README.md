@@ -190,6 +190,8 @@ npm test
 | `bank_accounts` | 銀行帳戶（is_default = 收費存入帳戶；預設 B001，請改為實際銀行與帳號） |
 | `prem_suspense` | 暫收保費檔：金流入帳先立暫收（收費單號 R…），沖銷到帳款後改已沖銷 |
 | `bank_txn` | 銀行存款檔：沖銷時建立（存入），開收入傳票後壓傳票號碼 |
+| `ao_stl_close` | 理賠帳款檔（22 欄＋擴充 iacc／dacc），賠款號碼 SC + 民國年月日 + 4 碼 |
+| `ao_stl_close_dtl` | 理賠帳款明細檔，依險類拆列：5111 強制汽車責任保險、5112 任意汽車保險 |
 | `gl_voucher_src` | 帳款 → 傳票對照（同一筆帳款同一事件只開一次） |
 | `quotes` | 報價單：方案、狀態1（報價中/已要保/已出單）、狀態2（未繳費/已繳費/已銷帳）、住火/地震/居家保費、試算明細；預留 policy_no / issued_at / paid_at；刪除為軟刪除 |
 | `quote_seq` | 要保號碼每日流水號（H + 民國年月日 + 4 碼） |
@@ -277,6 +279,20 @@ npm test
 - 暫收階段不開傳票（暫收視同銀存、不影響損益），之後會計實作再調整
 - 「傳票開立」視窗：**暫收保費明細**（入帳、沖銷狀態、銀存傳票）、**銀行存款明細**（期初、逐筆、累計餘額）
 - `POST /api/issue` `{ action:'pay', quoteNo, payCond }`：1 現金／2 開票／3 匯款
+
+### 汽車險理賠結案 → 理賠帳款檔
+
+理賠系統按「結案」→ Supabase Edge Function `close-claim` → `POST /api/external`：
+
+```json
+{ "type": "claim-close", "claimNo": "20261204-001", "policyNo": "Q20261118-M7L2G9", "description": "ABC-123 低複雜度",
+  "items": [ { "kind": "CC", "amount": 5000 }, { "kind": "AC", "amount": 10000 } ] }
+```
+- 主檔：iclose 賠款號碼（SC…）、iclose_type 1、fstl 1 賠款、dclose 結案日、iclaim 立案編號、ipolicy1 保單號碼、fstl_sta **F 審過**、insure_type C、sys_source CAR
+- 明細：強制險 → insure_kind 5111、任意險 → 5112（金額 0 的險類不寫）
+- 同一立案編號重送只回原賠款號碼，不重複寫入
+- 傳票開立：**理賠結案** 轉帳傳票（依賠案日）借 保險賠款 5111／5112、貸 應付保險賠款 2141（逐案），回寫理賠帳款檔 iacc／dacc
+- 「傳票開立」視窗 **理賠帳款明細** 可查
 
 ### 傳票開立（右上「傳票開立」）
 

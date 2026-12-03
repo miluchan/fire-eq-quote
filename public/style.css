@@ -170,3 +170,5 @@ table.list tr.total td { border-top: 2px solid #999; font-weight: 700; backgroun
 .pay-info td.amt { font-weight: 700; color: #b00020; }
 .pay-info label { margin-right: 14px; }
 .pay-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+
+.vkind.CLAIM { background: #8a3b2b; }

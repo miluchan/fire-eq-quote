@@ -446,6 +446,8 @@ async function pendingForVoucher(client, from, to) {
       issueRows: mem.ledger.filter((r) => r.ftype === 'P' && inRange(r.dplyend) && !done.has(`${r.id}|ISSUE`)),
       receiptRows: mem.ledger.filter((r) => r.ftype === 'P' && r.frcvpay === 'P' && inRange(r.dpay) && !done.has(`${r.id}|RECEIPT`))
         .map((r) => ({ ...r, bank_txn_id: ((mem.bankTxn || []).find((t) => t.ref_no && t.ref_no === r.ipay && !t.voucher_no) || {}).id || null })),
+      claimRows: (mem.stlClose || []).filter((r) => r.fstl === '1' && inRange(r.dclose) && !done.has(`${r.id}|CLAIM`))
+        .map((r) => ({ ...r, details: mem.stlCloseDtl.filter((d) => d.iclose === r.iclose) })),
     };
   }
   const cols = 'a.id, a.ipolicy1, a.nassured, a.insure_type, a.mprem, a.mprem_nt, a.dplyend, a.dpay, a.frcvpay, a.ipay, a.fpay_cond';
@@ -461,20 +463,30 @@ async function pendingForVoucher(client, from, to) {
       WHERE a.ftype = 'P' AND a.frcvpay = 'P' AND a.dpay BETWEEN $1 AND $2
         AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = a.id AND s.vtype = 'RECEIPT')
       ORDER BY a.dpay, a.ipolicy1`, [from, to]);
-  return { issueRows, receiptRows };
+  // 理賠結案：理賠帳款檔（賠款）＋明細
+  const { rows: claimRows } = await client.query(
+    `SELECT c.id, c.iclose, c.iclaim, c.ipolicy1, c.dclose,
+            COALESCE((SELECT json_agg(json_build_object('insure_kind', d.insure_kind, 'mstl_nt', d.mstl_nt))
+                        FROM ao_stl_close_dtl d
+                       WHERE d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl), '[]') AS details
+       FROM ao_stl_close c
+      WHERE c.fstl = '1' AND c.dclose BETWEEN $1 AND $2
+        AND NOT EXISTS (SELECT 1 FROM gl_voucher_src s WHERE s.ledger_id = c.id AND s.vtype = 'CLAIM')
+      ORDER BY c.dclose, c.iclose`, [from, to]);
+  return { issueRows, receiptRows, claimRows };
 }
 
 /** 傳票預覽（不寫入） */
 async function previewVouchers(from, to) {
   if (!usingDb()) {
     const p = await pendingForVoucher(null, from, to);
-    return V.buildVouchers(p.issueRows, p.receiptRows, V.DEFAULT_GL);
+    return V.buildVouchers(p.issueRows, p.receiptRows, V.DEFAULT_GL, p.claimRows);
   }
   const client = await getPool().connect();
   try {
     const gl = await loadGl(client);
     const p = await pendingForVoucher(client, from, to);
-    return V.buildVouchers(p.issueRows, p.receiptRows, gl);
+    return V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows);
   } finally {
     client.release();
   }
@@ -486,13 +498,17 @@ async function createVouchers(from, to) {
     mem.vouchers = mem.vouchers || [];
     mem.voucherSrc = mem.voucherSrc || new Set();
     const p = await pendingForVoucher(null, from, to);
-    const r = V.buildVouchers(p.issueRows, p.receiptRows, V.DEFAULT_GL);
+    const r = V.buildVouchers(p.issueRows, p.receiptRows, V.DEFAULT_GL, p.claimRows);
     for (const v of r.vouchers) {
       v.voucher_no = L.policyNoOf(v.vdate, memNextSeq('V', v.vdate), 'V');
       mem.vouchers.push({ ...v, created_at: new Date().toISOString(), status: '已開立' });
       v.ledgerIds.forEach((id) => mem.voucherSrc.add(`${id}|${v.vtype}`));
-      const fields = v.vtype === 'ISSUE' ? { iacc: v.voucher_no, dacc: taipeiToday() } : { ircv_acc: v.voucher_no, drcv_acc: taipeiToday() };
-      for (const row of mem.ledger) if (v.ledgerIds.includes(row.id)) Object.assign(row, fields);
+      if (v.vtype === 'CLAIM') {
+        for (const row of mem.stlClose) if (v.ledgerIds.includes(row.id)) Object.assign(row, { iacc: v.voucher_no, dacc: taipeiToday() });
+      } else {
+        const fields = v.vtype === 'ISSUE' ? { iacc: v.voucher_no, dacc: taipeiToday() } : { ircv_acc: v.voucher_no, drcv_acc: taipeiToday() };
+        for (const row of mem.ledger) if (v.ledgerIds.includes(row.id)) Object.assign(row, fields);
+      }
       mem.bankTxn = mem.bankTxn || [];
       for (const t of v.bankTxns || []) {
         const ex = t.bank_txn_id && mem.bankTxn.find((x) => x.id === t.bank_txn_id);
@@ -508,7 +524,7 @@ async function createVouchers(from, to) {
     await client.query("SELECT pg_advisory_xact_lock(hashtext('gl_voucher_batch'))");
     const gl = await loadGl(client);
     const p = await pendingForVoucher(client, from, to);
-    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl);
+    const r = V.buildVouchers(p.issueRows, p.receiptRows, gl, p.claimRows);
     let bankCode = null;
     for (const v of r.vouchers) {
       v.voucher_no = await nextPolicyNo(client, 'V', v.vdate);
@@ -525,9 +541,10 @@ async function createVouchers(from, to) {
       await client.query(
         `INSERT INTO gl_voucher_src (ledger_id, vtype, voucher_no)
          SELECT unnest($1::bigint[]), $2, $3`, [v.ledgerIds, v.vtype, v.voucher_no]);
-      // 帳款檔回寫：立帳傳票 → iacc／dacc；收費傳票 → ircv_acc／drcv_acc（開立傳票當天）
-      const [noCol, dayCol] = v.vtype === 'ISSUE' ? ['iacc', 'dacc'] : ['ircv_acc', 'drcv_acc'];
-      await client.query(`UPDATE ao_plyedr_prem SET ${noCol} = $1, ${dayCol} = $2 WHERE id = ANY($3::bigint[])`,
+      // 回寫：立帳傳票 → 帳款檔 iacc／dacc；收費傳票 → ircv_acc／drcv_acc；理賠結案 → 理賠帳款檔 iacc／dacc（開立傳票當天）
+      const [tbl, noCol, dayCol] = v.vtype === 'CLAIM' ? ['ao_stl_close', 'iacc', 'dacc']
+        : v.vtype === 'ISSUE' ? ['ao_plyedr_prem', 'iacc', 'dacc'] : ['ao_plyedr_prem', 'ircv_acc', 'drcv_acc'];
+      await client.query(`UPDATE ${tbl} SET ${noCol} = $1, ${dayCol} = $2 WHERE id = ANY($3::bigint[])`,
         [v.voucher_no, taipeiToday(), v.ledgerIds]);
       // 銀行存款檔：沖銷時已建立 → 壓傳票號碼；舊資料（沒有銀行存款檔）→ 補建一筆
       for (const t of v.bankTxns || []) {
@@ -554,6 +571,68 @@ async function createVouchers(from, to) {
   } finally {
     client.release();
   }
+}
+
+// ═════════ 理賠帳款檔 ═════════
+const CL = require('./claims');
+const trimRow = (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === 'string' ? v.trimEnd() : v]));
+
+/**
+ * 理賠結案寫入理賠帳款檔（主檔＋明細，單一交易）
+ * c: { claimNo, policyNo, description, items: [{ kind: 'CC'|'AC', amount }] }
+ * 同一受理號碼已結案過 → 回傳原賠款號碼（existed: true），不重複寫入
+ */
+async function closeClaim(c) {
+  const day = taipeiToday();
+  if (!usingDb()) {
+    mem.stlClose = mem.stlClose || []; mem.stlCloseDtl = mem.stlCloseDtl || [];
+    const ex = mem.stlClose.find((r) => r.sys_source === 'CAR' && r.iclaim === c.claimNo && r.fstl === '1');
+    if (ex) return { iclose: ex.iclose, existed: true, amount: ex.mstl_sum_nt, day: ex.dclose };
+    const iclose = L.policyNoOf(day, memNextSeq('SC', day), 'SC');
+    const { master, details } = CL.buildClaimClose(c, iclose, day);
+    mem.stlClose.push({ id: mem.stlClose.length + 1, ...master, iacc: '', dacc: null });
+    mem.stlCloseDtl.push(...details);
+    return { iclose, existed: false, amount: master.mstl_sum_nt, day };
+  }
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['claim|CAR|' + c.claimNo]);
+    const { rows: [ex] } = await client.query(
+      `SELECT iclose, mstl_sum_nt, dclose FROM ao_stl_close WHERE sys_source = 'CAR' AND iclaim = $1 AND fstl = '1' AND iclose_type = '1'`, [c.claimNo]);
+    if (ex) {
+      await client.query('ROLLBACK');
+      return { iclose: ex.iclose.trim(), existed: true, amount: ex.mstl_sum_nt, day: ex.dclose };
+    }
+    const iclose = await nextPolicyNo(client, 'SC', day);
+    const { master, details } = CL.buildClaimClose(c, iclose, day);
+    const ins = async (table, rec) => {
+      const cols = Object.keys(rec);
+      await client.query(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')})`, cols.map((k) => rec[k]));
+    };
+    await ins('ao_stl_close', master);
+    for (const d of details) await ins('ao_stl_close_dtl', d);
+    await client.query('COMMIT');
+    return { iclose, existed: false, amount: master.mstl_sum_nt, day };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/** 理賠帳款檔清單（賠案日區間，含明細） */
+async function listClaims(from, to) {
+  if (!usingDb()) {
+    return (mem.stlClose || []).filter((r) => r.dclose >= from && r.dclose <= to)
+      .map((r) => ({ ...r, details: (mem.stlCloseDtl || []).filter((d) => d.iclose === r.iclose) }));
+  }
+  const rows = await q(
+    `SELECT c.*, COALESCE((SELECT json_agg(d ORDER BY d.insure_kind) FROM ao_stl_close_dtl d
+                            WHERE d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl), '[]') AS details
+       FROM ao_stl_close c WHERE c.dclose BETWEEN $1 AND $2 ORDER BY c.iclose`, [from, to]);
+  return rows.map((r) => ({ ...trimRow(r), details: (r.details || []).map(trimRow) }));
 }
 
 /** 銀行存款明細（期初餘額、逐筆異動與累計餘額） */
@@ -754,7 +833,7 @@ async function getLedger(id) {
 
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
-  issuePolicy, payPolicy, listSuspense, issueExternal, listLedger, getLedger,
+  issuePolicy, payPolicy, listSuspense, issueExternal, closeClaim, listClaims, listLedger, getLedger,
   loginAgent, loginCustomer,
   loadGl, previewVouchers, createVouchers, listVouchers, getVoucher, listBankTxn,
 };

@@ -10,6 +10,9 @@
  *           借 銀行存款（彙總）
  *           貸 應收保費（逐張保單）
  *           同時寫入銀行存款檔 bank_txn（依收費單號逐筆存入），帳款檔回寫收費製票號碼／日期
+ *   CLAIM   理賠結案立帳（理賠帳款檔 ao_stl_close，依賠案日 dclose）  轉帳傳票
+ *           借 保險賠款（依明細險類 insure_kind＝科目代碼，彙總）
+ *           貸 應付保險賠款（逐案，子帳欄位放賠款號碼）
  *
  * 科目代碼、保單字軌對應的收入科目與營業稅率都放在資料表，可直接在 DB 修改
  */
@@ -132,13 +135,17 @@ INSERT INTO gl_accounts (code, name, category, dc) VALUES
   ('4111', '保費收入－火災保險',           '收入', 'C'),
   ('4121', '保費收入－強制汽車責任保險',   '收入', 'C'),
   ('4122', '保費收入－任意汽車保險',       '收入', 'C'),
-  ('4131', '保費收入－旅行平安保險',       '收入', 'C')
+  ('4131', '保費收入－旅行平安保險',       '收入', 'C'),
+  ('2141', '應付保險賠款',                 '負債', 'C'),
+  ('5111', '保險賠款－強制汽車責任保險',   '費用', 'D'),
+  ('5112', '保險賠款－任意汽車保險',       '費用', 'D')
 ON CONFLICT (code) DO NOTHING;
 
 INSERT INTO gl_account_map (map_key, account_code, note) VALUES
   ('AR',   '1151', '應收保費'),
   ('BANK', '1113', '收費入帳銀行'),
-  ('TAX',  '2131', '保費內含營業稅')
+  ('TAX',  '2131', '保費內含營業稅'),
+  ('CLAIM_AP', '2141', '理賠結案應付賠款')
 ON CONFLICT (map_key) DO NOTHING;
 
 INSERT INTO bank_accounts (bank_code, bank_name, account_no, account_code, is_default) VALUES
@@ -163,8 +170,11 @@ const DEFAULT_GL = {
     { code: '4121', name: '保費收入－強制汽車責任保險', category: '收入', dc: 'C' },
     { code: '4122', name: '保費收入－任意汽車保險', category: '收入', dc: 'C' },
     { code: '4131', name: '保費收入－旅行平安保險', category: '收入', dc: 'C' },
+    { code: '2141', name: '應付保險賠款', category: '負債', dc: 'C' },
+    { code: '5111', name: '保險賠款－強制汽車責任保險', category: '費用', dc: 'D' },
+    { code: '5112', name: '保險賠款－任意汽車保險', category: '費用', dc: 'D' },
   ],
-  map: { AR: '1151', BANK: '1113', TAX: '2131' },
+  map: { AR: '1151', BANK: '1113', TAX: '2131', CLAIM_AP: '2141' },
   premium: {
     PF: { label: '住宅火災保險', revenue_code: '4111', tax_rate: 0.05 },
     CC: { label: '強制汽車責任保險', revenue_code: '4121', tax_rate: 0 },
@@ -176,6 +186,7 @@ const DEFAULT_GL = {
 const VTYPES = {
   ISSUE: { kind: '轉帳傳票', label: '出單立帳' },
   RECEIPT: { kind: '收入傳票', label: '收費沖銷' },
+  CLAIM: { kind: '轉帳傳票', label: '理賠結案' },
 };
 
 const prefixOf = (policyNo) => (String(policyNo).match(/^[A-Z]+/) || [''])[0];
@@ -194,7 +205,7 @@ function splitTax(premium, rate) {
  * issueRows：尚未開立「出單立帳」的帳款；receiptRows：尚未開立「收費沖銷」的帳款
  * 回傳 { vouchers: [{ vtype, vkind, vdate, summary, lines, ledgerIds, totalDr, totalCr }], skipped: [{ ipolicy1, vtype, reason }] }
  */
-function buildVouchers(issueRows, receiptRows, gl) {
+function buildVouchers(issueRows, receiptRows, gl, claimRows = []) {
   const skipped = [];
   const vouchers = [];
   const name = (code) => (gl.accounts.find((a) => a.code === code) || {}).name || code;
@@ -275,8 +286,42 @@ function buildVouchers(issueRows, receiptRows, gl) {
     });
   }
 
-  // 同一天先立帳再收款
-  vouchers.sort((a, b) => a.vdate.localeCompare(b.vdate) || (a.vtype === 'ISSUE' ? -1 : 1));
+  // 理賠結案：借 保險賠款（依險類）／貸 應付保險賠款（逐案）
+  const apCode = gl.map.CLAIM_AP || '2141';
+  for (const [day, rows] of byDay(claimRows, 'dclose')) {
+    const debits = new Map();
+    const credits = [];
+    const ids = [];
+    for (const r of rows) {
+      const iclose = String(r.iclose).trim();
+      const dtl = (r.details || []).filter((d) => Number(d.mstl_nt) > 0);
+      const bad = dtl.find((d) => !gl.accounts.some((a) => a.code === String(d.insure_kind).trim()));
+      if (!dtl.length) { skipped.push({ ipolicy1: iclose, vtype: 'CLAIM', reason: '賠款金額為 0' }); continue; }
+      if (bad) { skipped.push({ ipolicy1: iclose, vtype: 'CLAIM', reason: `險類 ${String(bad.insure_kind).trim()} 不是會計科目（gl_accounts）` }); continue; }
+      let total = 0;
+      for (const d of dtl) {
+        const code = String(d.insure_kind).trim();
+        const amt = Math.round(Number(d.mstl_nt));
+        debits.set(code, (debits.get(code) || 0) + amt);
+        total += amt;
+      }
+      credits.push({ account_code: apCode, dr: 0, cr: total, ipolicy1: iclose,
+        memo: `理賠 ${String(r.iclaim || '').trim()} 保單 ${String(r.ipolicy1 || '').trim()}`.trim() });
+      ids.push(r.id);
+    }
+    if (!ids.length) continue;
+    finish({
+      vtype: 'CLAIM', vkind: VTYPES.CLAIM.kind, vdate: day,
+      summary: `${roc(day)} 理賠結案 ${ids.length} 件`,
+      lines: [...[...debits.entries()].sort(([a], [b]) => a.localeCompare(b))
+        .map(([code, amt]) => ({ account_code: code, dr: amt, cr: 0, ipolicy1: '', memo: '保險賠款' })), ...credits],
+      ledgerIds: ids,
+    });
+  }
+
+  // 同一天依序：出單立帳 → 收費沖銷 → 理賠結案
+  const ORDER = { ISSUE: 0, RECEIPT: 1, CLAIM: 2 };
+  vouchers.sort((a, b) => a.vdate.localeCompare(b.vdate) || ORDER[a.vtype] - ORDER[b.vtype]);
   return { vouchers, skipped };
 }
 

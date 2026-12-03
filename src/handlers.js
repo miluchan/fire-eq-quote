@@ -9,6 +9,7 @@ const { buildSeedSql } = require('./seed');
 const { LEDGER_FIELDS, EXT_KINDS, toIsoDate, buildPolicyLedger, buildExternalLedger } = require('./ledger');
 const crypto = require('crypto');
 const A = require('./auth');
+const { CLAIM_KINDS } = require('./claims');
 
 // 參考資料快取：Serverless 實例存活期間沿用，60 秒後重新讀 DB（改費率後最多 1 分鐘生效）
 let cache = null;
@@ -237,6 +238,30 @@ const handlers = {
     const keyOk = given.length === want.length && crypto.timingSafeEqual(given, want);
     if (!keyOk) throw new HttpError(401, 'API 金鑰錯誤');
 
+    // 汽車險理賠結案 → 理賠帳款檔 ao_stl_close／ao_stl_close_dtl
+    // { type:'claim-close', claimNo, policyNo, description, items:[{kind:'CC'|'AC', amount}] }
+    if (body.type === 'claim-close') {
+      const claimNo = String(body.claimNo || '').trim();
+      if (!claimNo || claimNo.length > 20) throw new HttpError(400, '缺少受理號碼 claimNo（最多 20 碼）');
+      const policyNo = String(body.policyNo || '').trim();
+      if (policyNo.length > 20) throw new HttpError(400, '保單號碼最多 20 碼');
+      const list = Array.isArray(body.items) ? body.items : [];
+      const seen = new Set();
+      const citems = [];
+      for (const it of list) {
+        const kind = String(it.kind || '');
+        if (!CLAIM_KINDS[kind]) throw new HttpError(400, `不支援的險類 ${kind}`);
+        if (seen.has(kind)) throw new HttpError(400, `險類 ${kind} 重複`);
+        seen.add(kind);
+        const amount = Math.round(Number(it.amount));
+        if (!Number.isFinite(amount) || amount < 0 || amount > 999999999) throw new HttpError(400, `${kind} 金額錯誤`);
+        citems.push({ kind, amount });
+      }
+      if (!citems.some((x) => x.amount > 0)) throw new HttpError(400, '決算金額合計需大於 0');
+      const r = await db.closeClaim({ claimNo, policyNo, description: body.description, items: citems });
+      return ok({ ok: true, ...r });
+    }
+
     const source = String(body.source || '').trim();
     const extRef = String(body.extRef || '').trim();
     if (!/^[a-z0-9-]{2,20}$/.test(source)) throw new HttpError(400, 'source 格式錯誤');
@@ -338,6 +363,7 @@ const handlers = {
    * GET  ?accounts=1             會計科目與對照設定
    * GET  ?bank=1&from=&to=       銀行存款明細（期初、逐筆、累計餘額）
    * GET  ?suspense=1&from=&to=   暫收保費檔（入帳日區間）
+   * GET  ?claims=1&from=&to=     理賠帳款檔（賠案日區間，含明細）
    * POST { action:'create', from, to }  傳票開立
    * 日期可用民國 7 碼（1151121）或 YYYY-MM-DD；出單立帳依出單日、收費沖銷依繳費日
    */
@@ -367,6 +393,7 @@ const handlers = {
     const [from, to] = range(query);
     if (query.bank) return ok(await db.listBankTxn(from, to));
     if (query.suspense) return ok(await db.listSuspense(from, to));
+    if (query.claims) return ok(await db.listClaims(from, to));
     if (query.preview) {
       const r = await db.previewVouchers(from, to);
       return ok({ from, to, vouchers: r.vouchers.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });
