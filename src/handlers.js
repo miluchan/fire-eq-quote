@@ -289,7 +289,12 @@ const handlers = {
     }
     const payment = body.paid ? { payCond: PAY_COND[body.payMethod] || '', payer: body.insuredName, day: paidDay } : null;
     // 從 Menu 進入網投的業代會帶代碼憑證；沒有或無效 → 網投 ec9999
-    const officer = A.officerOf(A.verifySso(body.agentToken));
+    const agent = A.verifySso(body.agentToken);
+    // requireAgent：業代專用系統（汽車險 B2B）出單一定要有公司業代／保經業代的有效憑證
+    if (body.requireAgent && (!agent || agent.t === 'C')) {
+      throw new HttpError(401, '業代登入憑證無效或已逾時，請由產險系統選單重新進入');
+    }
+    const officer = A.officerOf(agent);
     const r = await db.issueExternal({ source, extRef, items, payment },
       (it, policyNo, day) => ({ ...buildExternalLedger(it, policyNo, day, info), ...officer }));
     return ok({ ok: true, ...r });
