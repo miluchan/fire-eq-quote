@@ -20,8 +20,6 @@
     <button type="button" id="btnClear">清除畫面</button>
     <button type="button" id="btnQuery">查詢報價單</button>
     <button type="button" id="btnPrint">列印報價單</button>
-    <button type="button" id="btnLedger">帳款檔查詢</button>
-    <button type="button" id="btnVoucher">傳票開立</button>
     <button type="button" id="btnMenu">回選單</button>
     <button type="button" id="btnLogout">登出</button>
   </div>
@@ -285,50 +283,6 @@
   </div>
 </div>
 
-<!-- ═════════════ 帳款檔查詢 一覽表 ═════════════ -->
-<div id="ledgerModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="lmTitle">
-  <div class="modal-box">
-    <div class="modal-head">
-      <span id="lmTitle">帳款檔查詢　保批單帳款檔 (ao_plyedr_prem)</span>
-      <button type="button" class="modal-x" data-close="ledgerModal" aria-label="關閉">✕</button>
-    </div>
-    <div class="modal-filter">
-      關鍵字 <input id="lmKw" class="w20" placeholder="保單號碼 / 報價單號 / 保戶名稱">
-      類別型態 <select id="lmFtype"><option value="">全部</option></select>
-      收支註記 <select id="lmFrcv"><option value="">全部</option></select>
-      <button type="button" id="lmSearch">查詢</button>
-      <span id="lmCount" class="muted"></span>
-    </div>
-    <div class="modal-body">
-      <table class="list">
-        <thead>
-          <tr>
-            <th>保單號碼1</th><th>報價單號</th><th>保戶名稱</th><th>險別</th><th>出單日</th><th>類別型態</th><th>出單公司</th>
-            <th>保費金額</th><th>幣別</th><th>承保始期</th><th>承保終期</th><th>佣金別</th><th>收支註記</th><th>內容</th>
-          </tr>
-        </thead>
-        <tbody id="lmBody"></tbody>
-      </table>
-    </div>
-  </div>
-</div>
-
-<!-- 帳款檔內容 -->
-<div id="ledgerDetail" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ldTitle">
-  <div class="modal-box narrow">
-    <div class="modal-head">
-      <span id="ldTitle">帳款檔內容</span>
-      <button type="button" class="modal-x" data-close="ledgerDetail" aria-label="關閉">✕</button>
-    </div>
-    <div class="modal-body">
-      <table class="list detail-table">
-        <thead><tr><th>序號</th><th>欄位</th><th>中文名稱</th><th>資料型別</th><th>內容</th></tr></thead>
-        <tbody id="ldBody"></tbody>
-      </table>
-    </div>
-  </div>
-</div>
-
 <!-- ═════════════ 確認繳費（虛擬收費） ═════════════ -->
 <div id="payModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="payTitle">
   <div class="modal-box pay-box">
@@ -347,48 +301,12 @@
           <label><input type="radio" name="payCond" value="2"> 開票</label>
         </td></tr>
       </table>
-      <p class="muted">模擬收費：按下後帳款檔改為「已收費」、收費日期為今天，並產生收費單號；之後可於「傳票開立」開立收入傳票（借 銀行存款）。</p>
+      <p class="muted">模擬收費：按下後帳款檔改為「已收費」、收費日期為今天，並產生收費單號；之後由財會系統開立收入傳票（借 銀行存款）。</p>
       <div class="pay-actions">
         <button type="button" data-close="payModal">取消</button>
         <button type="button" id="payOk" class="issue">確認收費</button>
       </div>
     </div>
-  </div>
-</div>
-
-<!-- ═════════════ 傳票開立／查詢 ═════════════ -->
-<div id="voucherModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="vmTitle">
-  <div class="modal-box">
-    <div class="modal-head">
-      <span id="vmTitle">傳票開立　由保批單帳款檔 (ao_plyedr_prem) 產生</span>
-      <button type="button" class="modal-x" data-close="voucherModal" aria-label="關閉">✕</button>
-    </div>
-    <div class="modal-filter">
-      日期區間 <input id="vmFrom" class="w7" maxlength="7" inputmode="numeric" placeholder="1151121"> ～
-      <input id="vmTo" class="w7" maxlength="7" inputmode="numeric" placeholder="1151121">
-      <button type="button" id="vmPreview">預覽</button>
-      <button type="button" id="vmCreate" class="primary">開立傳票</button>
-      <button type="button" id="vmList">查詢已開傳票</button>
-      <button type="button" id="vmSusp">暫收保費明細</button>
-      <button type="button" id="vmBank">銀行存款明細</button>
-      <button type="button" id="vmClaims">理賠帳款明細</button>
-      <span class="muted">出單立帳依出單日、收費沖銷依繳費日；已開過的帳款不會重開</span>
-    </div>
-    <div class="modal-body">
-      <div id="vmNote" class="vm-note"></div>
-      <div id="vmBody"></div>
-    </div>
-  </div>
-</div>
-
-<!-- 傳票內容 -->
-<div id="voucherDetail" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="vdTitle">
-  <div class="modal-box narrow">
-    <div class="modal-head">
-      <span id="vdTitle">傳票內容</span>
-      <button type="button" class="modal-x" data-close="voucherDetail" aria-label="關閉">✕</button>
-    </div>
-    <div class="modal-body" id="vdBody"></div>
   </div>
 </div>
 

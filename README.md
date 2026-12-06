@@ -211,14 +211,9 @@ npm test
 | POST | `/api/quotes` | `action: save` 儲存報價單／`confirm` 確認要保（伺服器端重算保費；非報價中不可改） |
 | DELETE | `/api/quotes?no=報價單號` | 刪除（僅報價中，軟刪除） |
 | POST | `/api/issue` | 確認出單 `{quoteNo}`：需「已要保」；單一交易寫入 ao_plyedr_prem、報價單改「已出單」並記錄保單號碼 |
-| GET | `/api/ledger?kw=&ftype=&frcvpay=` | 帳款檔清單 |
-| GET | `/api/ledger?id=` | 帳款檔內容 |
 | POST | `/api/external` | 外部系統出單（汽車險網投），需 header `x-api-key` = 環境變數 `LEDGER_API_KEY`，見下方 |
 | GET | `/api/auth?captcha=1` / `?me=1` / `?sso=1` | 驗證碼／目前登入者／跨系統業代憑證 |
 | POST | `/api/auth` | `{action:'login', type, code, password, captcha, captchaToken}`、`{action:'logout'}` |
-| GET | `/api/vouchers?preview=1&from=&to=` | 傳票預覽（不寫入） |
-| POST | `/api/vouchers` | `{action:'create', from, to}` 傳票開立 |
-| GET | `/api/vouchers?from=&to=` / `?no=` | 已開傳票清單／傳票內容 |
 | GET | `/api/init` | 建立／更新資料表＋種子資料（可重複執行） |
 
 ### 出單寫入帳款檔的內容
@@ -295,9 +290,9 @@ npm test
 - 傳票開立：**理賠結案** 轉帳傳票（依賠案日）借 保險賠款 5111／5112、貸 應付保險賠款 2141（逐案），回寫理賠帳款檔 iacc／dacc
 - 「傳票開立」視窗 **理賠帳款明細** 可查
 
-### 傳票開立（右上「傳票開立」）
+### 傳票開立（已移到財會系統）
 
-選日期區間（民國 7 碼，預設今天）→ **預覽** → **開立傳票**。已開過的帳款不會重開，可放心重複執行。
+> v2.11 起帳款檔查詢、傳票開立移到獨立的 **財會系統**（bsk-accounting，功能選單「財會作業」，限公司業代），本系統只負責建表、出單寫帳款檔、外部出單 API、收費沖銷與理賠結案。以下分錄規則由財會系統沿用。
 
 | 事件 | 依據 | 傳票 | 分錄 |
 |---|---|---|---|
@@ -313,7 +308,7 @@ npm test
 - 登入頁 `/login`、功能選單 `/menu`；報價頁 `/` 未登入會導回登入頁（登入 12 小時有效）
 - 身份別：公司業代、保經業代（使用代號 6 碼＋密碼 8 碼）；網投客戶（代號＝身分證前 2 碼、密碼＝身分證後 8 碼）
 - 機器人驗證碼 4 位數字；業代密碼連續錯 5 次鎖定 15 分鐘
-- 帳款檔、傳票、報價單查詢限業代使用
+- 報價單查詢限業代使用；選單「財會作業」限公司業代
 - Vercel 環境變數 **AUTH_SECRET**（自訂亂碼）；未設定時沿用 LEDGER_API_KEY
 - 選單連結在 `public/menu.html` 最上方 `MENU`，網址變動改那裡
 

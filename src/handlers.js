@@ -300,18 +300,6 @@ const handlers = {
     return ok({ ok: true, ...r });
   },
 
-  /** 帳款檔查詢：?id= 內容；否則清單（kw / frcvpay / ftype） */
-  async ledger({ method, query, headers }) {
-    need(method, ['GET']);
-    requireUser(headers, true);
-    if (query.id) {
-      const row = await db.getLedger(query.id);
-      if (!row) throw new HttpError(404, '查無此帳款資料');
-      return ok(row);
-    }
-    return ok(await db.listLedger({ kw: query.kw || '', frcvpay: query.frcvpay || '', ftype: query.ftype || '' }));
-  },
-
   /**
    * 登入 /api/auth
    * GET  ?captcha=1                 機器人驗證碼（圖片＋憑證）
@@ -358,52 +346,6 @@ const handlers = {
     if (r.error) throw new HttpError(401, r.error);
     const u = { t: r.user.user_type, c: r.user.user_code, n: r.user.user_name };
     return { status: 200, data: { ok: true, user: me(u) }, headers: { 'Set-Cookie': A.sessionCookie(r.user, headers) } };
-  },
-
-  /**
-   * 傳票 /api/vouchers
-   * GET  ?no=傳票號碼            傳票內容（含明細）
-   * GET  ?from=&to=              傳票清單（傳票日期區間）
-   * GET  ?preview=1&from=&to=    預覽：區間內尚未開立的帳款會產生哪些傳票（不寫入）
-   * GET  ?accounts=1             會計科目與對照設定
-   * GET  ?bank=1&from=&to=       銀行存款明細（期初、逐筆、累計餘額）
-   * GET  ?suspense=1&from=&to=   暫收保費檔（入帳日區間）
-   * GET  ?claims=1&from=&to=     理賠帳款檔（賠案日區間，含明細）
-   * POST { action:'create', from, to }  傳票開立
-   * 日期可用民國 7 碼（1151121）或 YYYY-MM-DD；出單立帳依出單日、收費沖銷依繳費日
-   */
-  async vouchers({ method, query, body, headers }) {
-    need(method, ['GET', 'POST']);
-    requireUser(headers, true);
-    const range = (src) => {
-      const from = toIsoDate(src.from);
-      const to = toIsoDate(src.to || src.from);
-      if (!from || !to) throw new HttpError(400, '請輸入正確的日期區間（民國年月日 7 碼）');
-      if (from > to) throw new HttpError(400, '起日不可大於迄日');
-      if ((new Date(to) - new Date(from)) / 86400000 > 92) throw new HttpError(400, '日期區間最多 3 個月');
-      return [from, to];
-    };
-    if (method === 'POST') {
-      if (body.action !== 'create') throw new HttpError(400, '不支援的動作');
-      const [from, to] = range(body);
-      const r = await db.createVouchers(from, to);
-      return ok({ ok: true, from, to, created: r.vouchers.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });
-    }
-    if (query.no) {
-      const v = await db.getVoucher(String(query.no));
-      if (!v) throw new HttpError(404, '查無此傳票');
-      return ok(v);
-    }
-    if (query.accounts) return ok(await db.loadGl());
-    const [from, to] = range(query);
-    if (query.bank) return ok(await db.listBankTxn(from, to));
-    if (query.suspense) return ok(await db.listSuspense(from, to));
-    if (query.claims) return ok(await db.listClaims(from, to));
-    if (query.preview) {
-      const r = await db.previewVouchers(from, to);
-      return ok({ from, to, vouchers: r.vouchers.map(({ ledgerIds, bankTxns, ...v }) => ({ ...v, doc_count: ledgerIds.length })), skipped: r.skipped });
-    }
-    return ok(await db.listVouchers(from, to));
   },
 
   /**

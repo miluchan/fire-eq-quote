@@ -87,10 +87,10 @@
   const toLogin = () => location.replace('/login?next=' + encodeURIComponent(location.pathname));
 
   async function init() {
-    // 未登入 → 登入頁；網投客戶不顯示帳款檔、傳票、報價單查詢（限業代）
+    // 未登入 → 登入頁；網投客戶不顯示報價單查詢（限業代）。帳款檔、傳票已移到財會系統
     const me = await api('/api/auth?me=1');
     $('whoBadge').textContent = `${me.typeName} ${me.code}${me.name ? ' ' + me.name : ''}`;
-    if (me.type === 'C') ['btnLedger', 'btnVoucher', 'btnQuery'].forEach((id) => { $(id).hidden = true; });
+    if (me.type === 'C') $('btnQuery').hidden = true;
     document.documentElement.classList.remove('auth-pending');
     $('btnMenu').addEventListener('click', () => { location.href = '/menu'; });
     $('btnLogout').addEventListener('click', async () => {
@@ -116,10 +116,6 @@
     fillSelect($('cov_TPL_value'), covOptions('TPL'), 'value', (o) => o.value, defaultOpt('TPL'));
     ref.status1.forEach((s) => $('qmS1').insertAdjacentHTML('beforeend', `<option>${esc(s)}</option>`));
     ref.status2.forEach((s) => $('qmS2').insertAdjacentHTML('beforeend', `<option>${esc(s)}</option>`));
-
-    const lf = (n) => ref.ledgerFields.find((f) => f.name === n);
-    Object.entries(lf('ftype').codes).forEach(([k, v]) => $('lmFtype').insertAdjacentHTML('beforeend', `<option value="${esc(k)}">${esc(k)}:${esc(v)}</option>`));
-    Object.entries(lf('frcvpay').codes).forEach(([k, v]) => $('lmFrcv').insertAdjacentHTML('beforeend', `<option value="${esc(k)}">${esc(k)}:${esc(v)}</option>`));
 
     buildRiders();
     resetForm();
@@ -428,42 +424,21 @@
     });
     $('btnQuery').addEventListener('click', openQuery);
     $('btnPrint').addEventListener('click', printQuote);
-    $('btnLedger').addEventListener('click', openLedger);
-    $('btnVoucher').addEventListener('click', openVoucher);
-    $('vmPreview').addEventListener('click', () => withBusy($('vmPreview'), previewVouchers));
-    $('vmCreate').addEventListener('click', () => withBusy($('vmCreate'), createVouchers));
-    $('vmList').addEventListener('click', () => withBusy($('vmList'), listVouchers));
-    $('vmBank').addEventListener('click', () => withBusy($('vmBank'), listBank));
-    $('vmSusp').addEventListener('click', () => withBusy($('vmSusp'), listSuspense));
-    $('vmClaims').addEventListener('click', () => withBusy($('vmClaims'), listClaims));
-    $('vmBody').addEventListener('click', (e) => {
-      const b = e.target.closest('button[data-vno]');
-      if (b) openVoucherDetail(b.dataset.vno).catch((err) => alert(err.message));
-    });
     $('btnIssue').addEventListener('click', () => withBusy($('btnIssue'), issuePolicy));
     $('btnPay').addEventListener('click', openPay);
     $('btnEdit').addEventListener('click', editCurrent);
     $('btnDelete').addEventListener('click', () => withBusy($('btnDelete'), deleteCurrent));
     $('payOk').addEventListener('click', () => withBusy($('payOk'), payPolicy));
 
-    // 帳款檔
     $$('[data-close]').forEach((b) => b.addEventListener('click', () => $(b.dataset.close).classList.add('hidden')));
-    ['ledgerModal', 'ledgerDetail', 'voucherModal', 'voucherDetail', 'payModal'].forEach((id) => $(id).addEventListener('click', (e) => { if (e.target.id === id) $(id).classList.add('hidden'); }));
-    $('lmSearch').addEventListener('click', loadLedger);
-    $('lmKw').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadLedger(); });
-    $('lmFtype').addEventListener('change', loadLedger);
-    $('lmFrcv').addEventListener('change', loadLedger);
-    $('lmBody').addEventListener('click', (e) => {
-      const b = e.target.closest('button[data-id]');
-      if (b) openLedgerDetail(b.dataset.id).catch((err) => alert(err.message));
-    });
+    ['payModal'].forEach((id) => $(id).addEventListener('click', (e) => { if (e.target.id === id) $(id).classList.add('hidden'); }));
 
     // 查詢視窗
     $('qmClose').addEventListener('click', closeQuery);
     $('queryModal').addEventListener('click', (e) => { if (e.target.id === 'queryModal') closeQuery(); });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
-      const open = ['payModal', 'voucherDetail', 'voucherModal', 'ledgerDetail', 'ledgerModal', 'queryModal'].find((id) => !$(id).classList.contains('hidden'));
+      const open = ['payModal', 'queryModal'].find((id) => !$(id).classList.contains('hidden'));
       if (open) $(open).classList.add('hidden');
     });
     $('qmSearch').addEventListener('click', loadList);
@@ -679,205 +654,6 @@
     renderStatus(current);
     setMode('view', `保單 ${current.policy_no} 已繳費，收費單號 ${r.receiptNo}（已出單／已繳費）。可於右上「傳票開立」開立收入傳票。`);
     msg(`繳費完成，收費單號 ${r.receiptNo}，保費 ${fmt(r.ledger.mprem)} 元`);
-  }
-
-  // ── 帳款檔查詢 ───────────────────────────────────
-  const rocCompact = (iso) => {
-    if (!iso) return '';
-    const [y, m, d] = String(iso).slice(0, 10).split('-');
-    return `${Number(y) - 1911}${m}${d}`;
-  };
-  const ledgerField = (name) => REF.ledgerFields.find((f) => f.name === name);
-  const codeText = (name, v) => {
-    const c = ledgerField(name)?.codes;
-    return v && c && c[v] ? `${v}:${c[v]}` : (v ?? '');
-  };
-
-  function openLedger() {
-    $('ledgerModal').classList.remove('hidden');
-    $('lmKw').focus();
-    loadLedger();
-  }
-
-  async function loadLedger() {
-    const p = new URLSearchParams({ kw: $('lmKw').value.trim(), ftype: $('lmFtype').value, frcvpay: $('lmFrcv').value });
-    $('lmBody').innerHTML = '<tr><td colspan="14" class="center muted">查詢中…</td></tr>';
-    try {
-      const rows = await api('/api/ledger?' + p.toString());
-      $('lmCount').textContent = `共 ${rows.length} 筆`;
-      $('lmBody').innerHTML = rows.length ? rows.map((r) => `<tr>
-          <td><b>${esc(r.ipolicy1)}</b></td>
-          <td>${esc(r.quote_no)}</td>
-          <td>${esc(r.nassured)}</td>
-          <td>${esc(codeText('insure_type', r.insure_type))}</td>
-          <td>${rocCompact(r.dplyend)}</td>
-          <td>${esc(codeText('ftype', r.ftype))}</td>
-          <td>${esc(r.isub)}</td>
-          <td class="r"><b>${fmt(r.mprem)}</b></td>
-          <td>${esc(r.icur)}</td>
-          <td>${rocCompact(r.dbegin)}</td>
-          <td>${rocCompact(r.dend)}</td>
-          <td>${esc(codeText('fcommit', r.fcommit))}</td>
-          <td><span class="tag s2">${esc(codeText('frcvpay', r.frcvpay))}</span></td>
-          <td><button type="button" data-id="${esc(r.id)}">內容</button></td>
-        </tr>`).join('') : '<tr><td colspan="14" class="center muted">查無資料</td></tr>';
-    } catch (e) {
-      $('lmBody').innerHTML = `<tr><td colspan="14" class="center err">${esc(e.message)}</td></tr>`;
-    }
-  }
-
-  async function openLedgerDetail(id) {
-    const r = await api('/api/ledger?id=' + encodeURIComponent(id));
-    $('ldTitle').textContent = `帳款檔內容　${r.ipolicy1}`;
-    $('ldBody').innerHTML = REF.ledgerFields.map((f) => {
-      const v = r[f.name];
-      let text;
-      if (f.type === 'DATE') text = rocCompact(v);
-      else if (f.type.startsWith('DECIMAL')) {
-        const scale = Number((f.type.match(/,(\d+)\)/) || [])[1] || 0);
-        text = Number(v || 0).toLocaleString('zh-TW', { minimumFractionDigits: scale, maximumFractionDigits: scale });
-      } else if (f.type === 'INTEGER' || f.type === 'SMALLINT') text = String(v ?? 0);
-      else text = codeText(f.name, v);
-      const filled = /^(DECIMAL|INTEGER|SMALLINT)/.test(f.type) ? Number(v) !== 0 : Boolean(v);
-      return `<tr class="${filled ? 'filled' : ''}">
-        <td class="center">${f.seq}</td><td class="code">${esc(f.name)}</td><td>${esc(f.label)}</td>
-        <td class="code">${esc(f.type)}</td><td class="val">${esc(text)}</td></tr>`;
-    }).join('');
-    $('ledgerDetail').classList.remove('hidden');
-  }
-
-  // ── 傳票開立 ─────────────────────────────────────
-  const todayRoc = () => rocCompact(new Date(Date.now() + 8 * 3600 * 1000).toISOString());
-  const vRange = () => {
-    const from = $('vmFrom').value.trim(), to = $('vmTo').value.trim() || from;
-    if (!/^\d{7}$/.test(from) || !/^\d{7}$/.test(to)) throw new Error('請輸入民國年月日 7 碼，例 1151121');
-    return { from, to };
-  };
-  const vNote = (text, err) => { $('vmNote').textContent = text; $('vmNote').className = 'vm-note' + (err ? ' err' : ''); };
-
-  function openVoucher() {
-    if (!$('vmFrom').value) { $('vmFrom').value = todayRoc(); $('vmTo').value = todayRoc(); }
-    vNote('選擇日期區間後按「預覽」確認內容，再按「開立傳票」。');
-    $('vmBody').innerHTML = '';
-    $('voucherModal').classList.remove('hidden');
-  }
-
-  function voucherCard(v, withBtn) {
-    const lines = v.lines.map((l) => `<tr>
-        <td class="center">${l.line_no}</td><td class="code">${esc(l.account_code)}</td><td>${esc(l.account_name)}</td>
-        <td class="r">${l.dr ? fmt(l.dr) : ''}</td><td class="r">${l.cr ? fmt(l.cr) : ''}</td>
-        <td>${esc(l.ipolicy1)}</td><td>${esc(l.memo)}</td></tr>`).join('');
-    return `<div class="voucher">
-      <div class="voucher-head">
-        <b>${esc(v.voucher_no || '（預覽，開立時給號）')}</b>
-        <span class="vkind ${esc(v.vtype)}">${esc(v.vkind)}</span>
-        <span>傳票日期 ${rocCompact(v.vdate)}</span><span>${esc(v.summary)}</span>
-        ${withBtn ? `<button type="button" data-vno="${esc(v.voucher_no)}">內容</button>` : ''}
-      </div>
-      <table class="list">
-        <thead><tr><th>項次</th><th>科目代碼</th><th>科目名稱</th><th class="r">借方</th><th class="r">貸方</th><th>保單號碼</th><th>摘要</th></tr></thead>
-        <tbody>${lines}<tr class="total"><td colspan="3" class="r">合計</td>
-          <td class="r">${fmt(v.totalDr ?? v.total_dr)}</td><td class="r">${fmt(v.totalCr ?? v.total_cr)}</td><td colspan="2"></td></tr></tbody>
-      </table></div>`;
-  }
-
-  const skippedHtml = (sk) => (sk.length ? `<div class="vm-note err">以下帳款未開立：${sk.map((x) => esc(`${x.ipolicy1}（${x.reason}）`)).join('、')}</div>` : '');
-
-  async function previewVouchers() {
-    try {
-      const { from, to } = vRange();
-      const r = await api(`/api/vouchers?preview=1&from=${from}&to=${to}`);
-      vNote(r.vouchers.length ? `預覽：將開立 ${r.vouchers.length} 張傳票（尚未寫入）` : '此區間沒有待開立的帳款');
-      $('vmBody').innerHTML = r.vouchers.map((v) => voucherCard(v, false)).join('') + skippedHtml(r.skipped);
-    } catch (e) { vNote(e.message, true); }
-  }
-
-  async function createVouchers() {
-    try {
-      const { from, to } = vRange();
-      if (!confirm(`確定開立 ${from} ～ ${to} 的傳票？`)) return;
-      const r = await api('/api/vouchers', { action: 'create', from, to });
-      vNote(r.created.length ? `已開立 ${r.created.length} 張傳票：${r.created.map((v) => v.voucher_no).join('、')}` : '此區間沒有待開立的帳款（已開過的不會重開）');
-      $('vmBody').innerHTML = r.created.map((v) => voucherCard(v, true)).join('') + skippedHtml(r.skipped);
-    } catch (e) { vNote(e.message, true); }
-  }
-
-  async function listVouchers() {
-    try {
-      const { from, to } = vRange();
-      const rows = await api(`/api/vouchers?from=${from}&to=${to}`);
-      vNote(`已開傳票 共 ${rows.length} 張`);
-      $('vmBody').innerHTML = rows.length ? `<table class="list"><thead><tr>
-          <th>傳票號碼</th><th>傳票日期</th><th>傳票種類</th><th>摘要</th><th class="r">借方合計</th><th class="r">貸方合計</th><th>帳款筆數</th><th>狀態</th><th>內容</th>
-        </tr></thead><tbody>${rows.map((v) => `<tr>
-          <td><b>${esc(v.voucher_no)}</b></td><td>${rocCompact(v.vdate)}</td><td><span class="vkind ${esc(v.vtype)}">${esc(v.vkind)}</span></td>
-          <td>${esc(v.summary)}</td><td class="r">${fmt(v.total_dr)}</td><td class="r">${fmt(v.total_cr)}</td>
-          <td class="center">${esc(v.doc_count)}</td><td>${esc(v.status)}</td>
-          <td><button type="button" data-vno="${esc(v.voucher_no)}">內容</button></td></tr>`).join('')}</tbody></table>` : '';
-    } catch (e) { vNote(e.message, true); }
-  }
-
-  const PAY_COND = { 1: '現金', 2: '開票', 3: '匯款', 4: '信用卡', 5: '電子支付' };
-  async function listBank() {
-    try {
-      const { from, to } = vRange();
-      const r = await api(`/api/vouchers?bank=1&from=${from}&to=${to}`);
-      vNote(`銀行存款明細 ${from} ～ ${to}　共 ${r.rows.length} 筆`);
-      $('vmBody').innerHTML = `<table class="list"><thead><tr>
-          <th>日期</th><th>帳戶</th><th>摘要</th><th>收費單號</th><th>付款方式</th><th class="r">存入</th><th class="r">提出</th><th class="r">餘額</th><th>傳票號碼</th>
-        </tr></thead><tbody>
-        <tr class="total"><td colspan="7" class="r">期初餘額</td><td class="r">${fmt(r.opening)}</td><td></td></tr>
-        ${r.rows.map((t) => `<tr>
-          <td>${rocCompact(t.txn_date)}</td><td>${esc(t.bank_name)}</td><td>${esc(t.summary)}</td><td>${esc(t.ref_no)}</td>
-          <td>${esc(PAY_COND[String(t.pay_cond).trim()] || '')}</td>
-          <td class="r">${t.dc === 'D' ? fmt(t.amount) : ''}</td><td class="r">${t.dc === 'C' ? fmt(t.amount) : ''}</td>
-          <td class="r">${fmt(t.balance)}</td>
-          <td>${t.voucher_no ? `<button type="button" data-vno="${esc(t.voucher_no)}">${esc(t.voucher_no)}</button>` : ''}</td></tr>`).join('')}
-        <tr class="total"><td colspan="7" class="r">期末餘額</td><td class="r">${fmt(r.closing)}</td><td></td></tr>
-        </tbody></table>`;
-    } catch (e) { vNote(e.message, true); }
-  }
-
-  const SRC = { 'car-online': '汽車險網投', 'travel-online': '旅遊險網投', 'fire-pay': '住火繳費', bank: '銀行匯入' };
-  async function listSuspense() {
-    try {
-      const { from, to } = vRange();
-      const rows = await api(`/api/vouchers?suspense=1&from=${from}&to=${to}`);
-      const open = rows.filter((r) => r.status !== '已沖銷');
-      vNote(`暫收保費 ${from} ～ ${to}　共 ${rows.length} 筆${open.length ? `，未沖銷 ${open.length} 筆` : ''}`, open.length > 0);
-      $('vmBody').innerHTML = rows.length ? `<table class="list"><thead><tr>
-          <th>收費單號</th><th>入帳日</th><th>來源</th><th>單號</th><th>付款人</th><th>付款方式</th><th class="r">金額</th><th>狀態</th><th>銀存傳票</th>
-        </tr></thead><tbody>${rows.map((r) => `<tr>
-          <td><b>${esc(r.rcv_no)}</b></td><td>${rocCompact(r.rcv_date)}</td><td>${esc(SRC[r.source] || r.source)}</td><td>${esc(r.ref_no)}</td>
-          <td>${esc(r.payer)}</td><td>${esc(PAY_COND[String(r.pay_cond).trim()] || '')}</td><td class="r">${fmt(r.amount)}</td>
-          <td><span class="tag s2">${esc(r.status)}</span></td>
-          <td>${r.voucher_no ? `<button type="button" data-vno="${esc(r.voucher_no)}">${esc(r.voucher_no)}</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '';
-    } catch (e) { vNote(e.message, true); }
-  }
-
-  const KIND_NAME = { 5111: '強制險', 5112: '任意險' };
-  const STL_STA = { N: '未審', F: '審過', S: '彙計', P: '支付', C: '理賠退件' };
-  async function listClaims() {
-    try {
-      const { from, to } = vRange();
-      const rows = await api(`/api/vouchers?claims=1&from=${from}&to=${to}`);
-      vNote(`理賠帳款檔（賠案日 ${from} ～ ${to}）共 ${rows.length} 件`);
-      $('vmBody').innerHTML = rows.length ? `<table class="list"><thead><tr>
-          <th>賠款號碼</th><th>賠案日</th><th>受理號碼</th><th>保單號碼</th><th>險類明細</th><th class="r">賠款金額</th><th>賠案狀態</th><th>說明</th><th>立帳傳票</th>
-        </tr></thead><tbody>${rows.map((r) => `<tr>
-          <td><b>${esc(r.iclose)}</b></td><td>${rocCompact(r.dclose)}</td><td>${esc(r.iclaim)}</td><td>${esc(r.ipolicy1)}</td>
-          <td>${(r.details || []).map((d) => `${esc(KIND_NAME[String(d.insure_kind).trim()] || d.insure_kind)} ${fmt(d.mstl_nt)}`).join('<br>')}</td>
-          <td class="r">${fmt(r.mstl_sum_nt)}</td><td>${esc(STL_STA[String(r.fstl_sta).trim()] || r.fstl_sta)}</td><td>${esc(r.cprocess)}</td>
-          <td>${String(r.iacc || '').trim() ? `<button type="button" data-vno="${esc(String(r.iacc).trim())}">${esc(String(r.iacc).trim())}</button>` : ''}</td></tr>`).join('')}</tbody></table>` : '';
-    } catch (e) { vNote(e.message, true); }
-  }
-
-  async function openVoucherDetail(no) {
-    const v = await api('/api/vouchers?no=' + encodeURIComponent(no));
-    v.lines = v.lines.map((l) => ({ ...l, dr: Number(l.dr), cr: Number(l.cr) }));
-    $('vdTitle').textContent = `傳票內容　${v.voucher_no}`;
-    $('vdBody').innerHTML = voucherCard(v, false);
-    $('voucherDetail').classList.remove('hidden');
   }
 
   init().catch((e) => msg('初始化失敗：' + e.message, false));
