@@ -427,6 +427,42 @@ const CL = require('./claims');
  * c: { claimNo, policyNo, description, items: [{ kind: 'CC'|'AC', amount }] }
  * 同一受理號碼已結案過 → 回傳原賠款號碼（existed: true），不重複寫入
  */
+/**
+ * 理賠付款狀況（付款單 claim_pay 由財會系統建立）
+ * 回傳 { iclose: { dclose, fstl_sta, claim_amt, compulsory, voluntary, paid_amt, paid_date, paid_off } }
+ */
+async function claimPayStatus(icloses) {
+  if (!usingDb()) return {};
+  const p = getPool();
+  const { rows } = await p.query(
+    `SELECT rtrim(c.iclose) AS iclose, c.dclose, rtrim(c.fstl_sta) AS fstl_sta,
+            COALESCE(SUM(round(d.mstl_nt)), 0)::bigint AS claim_amt,
+            COALESCE(SUM(round(d.mstl_nt)) FILTER (WHERE rtrim(d.insure_kind) = '5111'), 0)::bigint AS compulsory,
+            COALESCE(SUM(round(d.mstl_nt)) FILTER (WHERE rtrim(d.insure_kind) <> '5111'), 0)::bigint AS voluntary
+       FROM ao_stl_close c
+       LEFT JOIN ao_stl_close_dtl d ON d.iclose = c.iclose AND d.iclose_type = c.iclose_type AND d.fstl = c.fstl
+      WHERE c.fstl = '1' AND rtrim(c.iclose) = ANY($1)
+      GROUP BY c.iclose, c.dclose, c.fstl_sta`, [icloses]);
+  const out = {};
+  for (const r of rows) {
+    out[r.iclose] = { dclose: r.dclose, fstl_sta: r.fstl_sta, claim_amt: Number(r.claim_amt), compulsory: Number(r.compulsory),
+      voluntary: Number(r.voluntary), paid_amt: 0, paid_date: null, paid_off: false };
+  }
+  const { rows: [t] } = await p.query("SELECT to_regclass('public.claim_pay') IS NOT NULL AS ok");
+  if (t.ok && rows.length) {
+    const { rows: pays } = await p.query(
+      `SELECT rtrim(iclose) AS iclose, SUM(amount)::bigint AS paid_amt, max(pay_date) AS paid_date
+         FROM claim_pay WHERE status = '已付款' AND rtrim(iclose) = ANY($1) GROUP BY 1`, [icloses]);
+    for (const x of pays) {
+      if (!out[x.iclose]) continue;
+      out[x.iclose].paid_amt = Number(x.paid_amt);
+      out[x.iclose].paid_date = x.paid_date;
+    }
+  }
+  for (const v of Object.values(out)) v.paid_off = v.claim_amt > 0 && v.paid_amt >= v.claim_amt;
+  return out;
+}
+
 async function closeClaim(c) {
   const day = taipeiToday();
   if (!usingDb()) {
@@ -570,6 +606,6 @@ async function payPolicy(quoteNo, payCond) {
 
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
-  issuePolicy, payPolicy, issueExternal, closeClaim,
+  issuePolicy, payPolicy, issueExternal, closeClaim, claimPayStatus,
   loginAgent, loginCustomer,
 };

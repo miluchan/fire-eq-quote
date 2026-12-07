@@ -262,6 +262,14 @@ const handlers = {
       return ok({ ok: true, ...r });
     }
 
+    // 理賠付款狀況（財會系統理賠付款）：{ type:'claim-status', iclose:['SC…', …] } → { ok, status: { SC…: {...} } }
+    if (body.type === 'claim-status') {
+      const list = (Array.isArray(body.iclose) ? body.iclose : []).map((x) => String(x || '').trim()).filter((x) => x && x.length <= 20);
+      if (!list.length) throw new HttpError(400, '缺少賠款號碼 iclose');
+      if (list.length > 100) throw new HttpError(400, '一次最多查 100 筆');
+      return ok({ ok: true, status: await db.claimPayStatus([...new Set(list)]) });
+    }
+
     const source = String(body.source || '').trim();
     const extRef = String(body.extRef || '').trim();
     if (!/^[a-z0-9-]{2,20}$/.test(source)) throw new HttpError(400, 'source 格式錯誤');
