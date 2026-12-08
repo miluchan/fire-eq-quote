@@ -549,7 +549,15 @@ async function receiveAndApply(client, pay) {
   const { rows: policies } = await client.query(
     `UPDATE ao_plyedr_prem SET frcvpay = 'P', dpay = $2, ipay = $3, fpay_cond = $4
       WHERE id = ANY($1::bigint[]) RETURNING ipolicy1`, [pay.ledgerIds, pay.day, rcvNo, pay.payCond || '']);
-  await C.markReceived(client, pay.ledgerIds, rcvNo, pay.day); // 佣金改已收費（實收實付）
+  // 佣金改已收費（實收實付）；失敗不影響收費（之後依帳款檔重建時會帶入）
+  await client.query('SAVEPOINT comm_rcv');
+  try {
+    await C.markReceived(client, pay.ledgerIds, rcvNo, pay.day);
+    await client.query('RELEASE SAVEPOINT comm_rcv');
+  } catch (e) {
+    await client.query('ROLLBACK TO SAVEPOINT comm_rcv');
+    console.error('佣金收費註記失敗（收費照常）', e.message);
+  }
   const { rows: [bank] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
   if (!bank) throw new DbError(500, '請先在 bank_accounts 設定預設收費帳戶（is_default = true）');
   const summary = `保費收款 ${policies.map((x) => String(x.ipolicy1).trim()).join('、')}`.slice(0, 100);

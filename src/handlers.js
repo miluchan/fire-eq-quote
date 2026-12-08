@@ -377,7 +377,7 @@ const handlers = {
       (SELECT count(*) FROM gl_voucher)::int AS gl_voucher,
       (SELECT count(*) FROM ao_commit)::int AS ao_commit`);
     return ok({ ok: true, message: '✔ 資料表建立／更新完成、種子資料寫入完成', counts: r.rows[0],
-      commission: { checked: commission.checked, created: commission.created, skipped: commission.skipped.slice(0, 20) } });
+      commission: { checked: commission.checked, created: commission.created, recalculated: commission.recalculated, skipped: commission.skipped.slice(0, 20) } });
   },
 };
 

@@ -4,7 +4,8 @@
  *
  * 規則
  * - 身分別：iofficer = ec9999（網投 B2C）→ 無佣金，不建檔；ibroker 有值 → 保經（B）；其餘 → 公司業代（E）
- * - 計佣保費＝未稅保費＝台幣保費 ÷（1＋營業稅率）（營業稅率見 gl_premium_map.tax_rate）
+ * - 保經：佣金帳款檔的經紀人＝保經代號（保經業代檔 comm_broker_agent 依業代代號查保經代號；查不到沿用帳款檔 ibroker）
+ * - 計佣保費＝出單保費（＝實收保費；營業稅 5% 外加，由公司負擔，不從保費扣）
  * - 佣金率表 comm_rate 有版本（comm_rate_ver）：依出單日取「已生效、生效日 ≦ 出單日」最新的版本
  *   同一版本內：保經先找該保經代號的設定，沒有再用「全部保經」；計算方式 R 比率（rate）／F 定額（fixed_amt，每張保單）
  * - 主檔 ao_commit：每筆帳款一筆（保單合計、收支狀態、彙計／支付單號）
@@ -76,7 +77,7 @@ CREATE TABLE IF NOT EXISTS ao_commit (
   drcv        DATE,                                  --  9 收費日
   icur        CHAR(2)       NOT NULL DEFAULT 'NT',   -- 10 幣別
   mcover      DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 11 保額
-  mpremium    DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 12 保費（計佣保費＝未稅保費）
+  mpremium    DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 12 保費（計佣保費＝出單保費）
   mcommit     DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 13 佣金
   magent      DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 14 代理費
   mdeal       DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 15 手續費
@@ -127,10 +128,37 @@ CREATE TABLE IF NOT EXISTS ao_commit_dtl (
   ibroker     CHAR(10)      NOT NULL DEFAULT '',     -- 15 經紀人
   id          BIGSERIAL     PRIMARY KEY,             -- 以下為本系統追加
   commit_id   BIGINT        NOT NULL REFERENCES ao_commit(id) ON DELETE CASCADE,
-  mpremium    DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 計佣保費（未稅）
+  mpremium    DECIMAL(17,4) NOT NULL DEFAULT 0,      -- 計佣保費（＝出單保費）
   calc        CHAR(1)       NOT NULL DEFAULT 'R',    -- R 比率 / F 定額
   pcommit     DECIMAL(11,4) NOT NULL DEFAULT 0       -- 佣金率（定額時為 0）
 );
+-- 保經代號檔：保險經紀人 B###、保險代理人 A###
+CREATE TABLE IF NOT EXISTS comm_broker (
+  ibroker      VARCHAR(10) PRIMARY KEY,              -- 保經代號 B001 / A001
+  name         VARCHAR(60) NOT NULL,                 -- 保經公司名稱
+  tax_id       VARCHAR(8)  NOT NULL DEFAULT '',      -- 統一編號
+  owner        VARCHAR(30) NOT NULL DEFAULT '',      -- 負責人
+  phone        VARCHAR(20) NOT NULL DEFAULT '',      -- 公司電話
+  bank_code    VARCHAR(7)  NOT NULL DEFAULT '',      -- 匯款銀行代碼（含分行）
+  account_no   VARCHAR(20) NOT NULL DEFAULT '',      -- 匯款帳號
+  account_name VARCHAR(60) NOT NULL DEFAULT '',      -- 戶名
+  active       BOOLEAN     NOT NULL DEFAULT true,
+  updated_by   VARCHAR(10) NOT NULL DEFAULT '',
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- 保經業代檔：業代代號（＝保經業代登入代號）→ 保經代號
+CREATE TABLE IF NOT EXISTS comm_broker_agent (
+  agent_code   VARCHAR(10) PRIMARY KEY,              -- 業代代號
+  ibroker      VARCHAR(10) NOT NULL REFERENCES comm_broker(ibroker),
+  name         VARCHAR(30) NOT NULL DEFAULT '',      -- 姓名
+  mobile       VARCHAR(10) NOT NULL DEFAULT '',      -- 手機號碼
+  email        VARCHAR(80) NOT NULL DEFAULT '',
+  active       BOOLEAN     NOT NULL DEFAULT true,
+  updated_by   VARCHAR(10) NOT NULL DEFAULT '',
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS comm_broker_agent_x1 ON comm_broker_agent (ibroker);
+
 CREATE UNIQUE INDEX IF NOT EXISTS ao_cdetail_ix_1 ON ao_commit_dtl (ipolicy1, ipolicy2, iendorse, insure_kind, iofficer, ibroker);
 `;
 
@@ -145,12 +173,12 @@ function agentTypeOf(iofficer, ibroker) {
 
 /**
  * 佣金計算（純函式，方便測試）
- * premiumNt：台幣保費（含稅）；taxRate：營業稅率；rate：{ calc, rate, fixed_amt }
- * 回傳 { base（未稅保費，4 位小數）, commit（4 位小數）, commitNt（整數） }
+ * premiumNt：台幣出單保費（計佣基礎）；rate：{ calc, rate, fixed_amt }
+ * 回傳 { base（計佣保費）, commit（4 位小數）, commitNt（整數） }
  */
-function calcCommission(premiumNt, taxRate, rate) {
+function calcCommission(premiumNt, rate) {
   const prem = Number(premiumNt) || 0;
-  const base = Math.round((prem / (1 + Number(taxRate || 0))) * 10000) / 10000;
+  const base = Math.round(prem * 10000) / 10000;
   let commit;
   if (rate.calc === 'F') commit = Math.sign(prem) * Number(rate.fixed_amt || 0);
   else commit = Math.round(base * Number(rate.rate || 0) * 10000) / 10000;
@@ -173,7 +201,8 @@ let tableReady = false;
 /** 佣金資料表是否已建立（部署後還沒執行 /api/init 時，出單不受影響、之後補建） */
 async function ready(client) {
   if (tableReady) return true;
-  const { rows: [r] } = await client.query("SELECT to_regclass('public.ao_commit') IS NOT NULL AND to_regclass('public.comm_rate') IS NOT NULL AS ok");
+  const { rows: [r] } = await client.query(`SELECT to_regclass('public.ao_commit') IS NOT NULL AND to_regclass('public.comm_rate') IS NOT NULL
+                                                 AND to_regclass('public.comm_broker_agent') IS NOT NULL AS ok`);
   tableReady = Boolean(r.ok);
   return tableReady;
 }
@@ -191,22 +220,27 @@ async function writeCommission(client, ledgerId) {
   if (!l) return { created: false, reason: '查無帳款' };
   const agentType = agentTypeOf(l.iofficer, l.ibroker);
   if (!agentType) return { created: false, reason: '網投（B2C）無佣金' };
+  let ibroker = String(l.ibroker || '').trim();
+  if (agentType === 'B') {
+    const { rows: [a] } = await client.query('SELECT ibroker FROM comm_broker_agent WHERE agent_code = $1 AND active', [String(l.iofficer).trim()]);
+    if (a) ibroker = a.ibroker.trim();
+  }
   const { rows: [ex] } = await client.query('SELECT id FROM ao_commit WHERE ledger_id = $1', [ledgerId]);
   if (ex) return { created: false, reason: '已建立' };
   const prefix = String(l.ipolicy1).trim().slice(0, 2);
   if (!l.commit_code) return { created: false, reason: `險種 ${prefix} 未設定佣金支出科目` };
   const day = l.dplyend;
-  const rate = await findRate(client, agentType, l.ibroker, prefix, day);
+  const rate = await findRate(client, agentType, ibroker, prefix, day);
   if (!rate) return { created: false, reason: '沒有已生效的佣金率版本' };
   if (rate.none) return { created: false, reason: `佣金率版本 ${rate.ver_no} 沒有 ${agentType === 'B' ? '保經' : '公司業代'}／${prefix} 的設定` };
-  const c = calcCommission(l.mprem_nt, l.tax_rate, rate);
+  const c = calcCommission(l.mprem_nt, rate);
   const paid = String(l.frcvpay).trim() === 'P';
   const t = (v) => String(v ?? '').trim();
   const { rows: [m] } = await client.query(
     `INSERT INTO ao_commit (ipolicy1, ipolicy2, iendorse, iofficer, ibroker, icard, insure_type, ircv, drcv, icur,
        mpremium, mcommit, mcommit_nt, dplyend, ftype, fstatus, sys_source, irelative, ledger_id, agent_type, ver_no)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) RETURNING id`,
-    [t(l.ipolicy1), t(l.ipolicy2), t(l.iendorse), t(l.iofficer), t(l.ibroker), t(l.icard), t(l.insure_type),
+    [t(l.ipolicy1), t(l.ipolicy2), t(l.iendorse), t(l.iofficer), ibroker, t(l.icard), t(l.insure_type),
       paid ? t(l.ipay) : '', paid ? l.dpay : null, t(l.icur) || 'NT',
       c.base, c.commit, c.commitNt, day, t(l.ftype) === 'E' ? 'E' : 'P', paid ? 'R' : 'N',
       t(l.sys_source), t(l.irelative), ledgerId, agentType, rate.ver_no]);
@@ -215,7 +249,7 @@ async function writeCommission(client, ledgerId) {
        commit_id, mpremium, calc, pcommit)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
     [t(l.ipolicy1), t(l.ipolicy2), t(l.iendorse), l.commit_code, t(l.icur) || 'NT', c.commit, c.commitNt,
-      t(l.iofficer), t(l.ibroker), m.id, c.base, rate.calc, rate.calc === 'R' ? Number(rate.rate) : 0]);
+      t(l.iofficer), ibroker, m.id, c.base, rate.calc, rate.calc === 'R' ? Number(rate.rate) : 0]);
   return { created: true, commitNt: c.commitNt, verNo: rate.ver_no };
 }
 
@@ -227,8 +261,16 @@ async function markReceived(client, ledgerIds, rcvNo, day) {
     [ledgerIds, rcvNo, day]);
 }
 
-/** 補建：已出單、還沒有佣金帳款的帳款全部補上（可重複執行） */
+/**
+ * 補建：已出單、還沒有佣金帳款的帳款全部補上（可重複執行）
+ * 另：尚未立帳、尚未彙計的佣金帳款，計佣保費與出單保費不同（舊版用未稅保費）→ 刪除重算
+ */
 async function backfill(client) {
+  if (!(await ready(client))) return { checked: 0, created: 0, recalculated: 0, skipped: [] };
+  const { rows: del } = await client.query(
+    `DELETE FROM ao_commit c USING ao_plyedr_prem p
+      WHERE p.id = c.ledger_id AND c.iacc = '' AND c.igroup = '' AND c.fstatus IN ('N', 'R') AND c.mpremium <> p.mprem_nt RETURNING c.id`);
+  const recalculated = del.length;
   const { rows } = await client.query(
     `SELECT p.id FROM ao_plyedr_prem p
       WHERE NOT EXISTS (SELECT 1 FROM ao_commit c WHERE c.ledger_id = p.id)
@@ -241,7 +283,7 @@ async function backfill(client) {
     if (x.created) created += 1;
     else skipped.push({ ledgerId: r.id, reason: x.reason });
   }
-  return { checked: rows.length, created, skipped };
+  return { checked: rows.length, created, recalculated: recalculated || 0, skipped };
 }
 
 module.exports = { COMMIT_SCHEMA, ONLINE_OFFICER, agentTypeOf, calcCommission, findRate, writeCommission, markReceived, backfill };
