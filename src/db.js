@@ -9,6 +9,23 @@ const R = require('./refdata');
 let pool = null;
 const mem = { quotes: new Map(), seq: new Map(), ledger: [], policySeq: new Map() };
 const L = require('./ledger');
+const C = require('./commission');
+
+/**
+ * 出單時寫入佣金帳款檔（同一交易；用 SAVEPOINT，佣金寫入失敗不影響出單，之後由 /api/init 補建）
+ */
+async function writeCommissionSafe(client, ledgerId) {
+  await client.query('SAVEPOINT comm');
+  try {
+    const r = await C.writeCommission(client, ledgerId);
+    await client.query('RELEASE SAVEPOINT comm');
+    return r;
+  } catch (e) {
+    await client.query('ROLLBACK TO SAVEPOINT comm');
+    console.error('佣金帳款寫入失敗（出單照常）', ledgerId, e.message);
+    return { created: false, reason: e.message };
+  }
+}
 
 function dbUrl() {
   return process.env.DATABASE_URL || process.env.POSTGRES_URL || '';
@@ -256,6 +273,7 @@ async function issuePolicy(quoteNo, build) {
     const { rows: [ledger] } = await client.query(
       `INSERT INTO ao_plyedr_prem (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
       cols.map((c) => rec[c]));
+    await writeCommissionSafe(client, ledger.id);
     const { rows: [quote] } = await client.query(
       `UPDATE quotes SET status1 = '已出單', policy_no = $2, issued_at = now(), updated_at = now()
         WHERE quote_no = $1 RETURNING *`, [quoteNo, policyNo]);
@@ -334,6 +352,7 @@ async function issueExternal({ source, extRef, items, payment }, build) {
         `INSERT INTO ao_plyedr_prem (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING id`,
         cols.map((c) => rec[c]));
       newIds.push(ins.id);
+      await writeCommissionSafe(client, ins.id);
       amount += Number(rec.mprem_nt);
       await client.query(
         'INSERT INTO ext_policy_issue (source, ext_ref, kind, ipolicy1) VALUES ($1, $2, $3, $4)',
@@ -530,6 +549,7 @@ async function receiveAndApply(client, pay) {
   const { rows: policies } = await client.query(
     `UPDATE ao_plyedr_prem SET frcvpay = 'P', dpay = $2, ipay = $3, fpay_cond = $4
       WHERE id = ANY($1::bigint[]) RETURNING ipolicy1`, [pay.ledgerIds, pay.day, rcvNo, pay.payCond || '']);
+  await C.markReceived(client, pay.ledgerIds, rcvNo, pay.day); // 佣金改已收費（實收實付）
   const { rows: [bank] } = await client.query('SELECT bank_code FROM bank_accounts WHERE is_default AND active LIMIT 1');
   if (!bank) throw new DbError(500, '請先在 bank_accounts 設定預設收費帳戶（is_default = true）');
   const summary = `保費收款 ${policies.map((x) => String(x.ipolicy1).trim()).join('、')}`.slice(0, 100);
@@ -604,8 +624,25 @@ async function payPolicy(quoteNo, payCond) {
   }
 }
 
+/** 補建佣金帳款檔（/api/init 呼叫；可重複執行） */
+async function backfillCommission() {
+  if (!usingDb()) return null;
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const r = await C.backfill(client);
+    await client.query('COMMIT');
+    return r;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
-  issuePolicy, payPolicy, issueExternal, closeClaim, claimPayStatus,
+  issuePolicy, payPolicy, issueExternal, closeClaim, claimPayStatus, backfillCommission,
   loginAgent, loginCustomer,
 };

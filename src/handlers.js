@@ -366,6 +366,7 @@ const handlers = {
     await db.exec(SCHEMA);
     await db.exec(buildSeedSql());
     cache = null;
+    const commission = await db.backfillCommission(); // 已出單的保單補建佣金帳款檔
     const r = await db.exec(`SELECT
       (SELECT count(*) FROM zip_codes)::int AS zips,
       (SELECT count(*) FROM plans)::int AS plans,
@@ -373,8 +374,10 @@ const handlers = {
       (SELECT count(*) FROM coverage_premiums)::int AS coverage_premiums,
       (SELECT count(*) FROM quotes WHERE deleted_at IS NULL)::int AS quotes,
       (SELECT count(*) FROM ao_plyedr_prem)::int AS ao_plyedr_prem,
-      (SELECT count(*) FROM gl_voucher)::int AS gl_voucher`);
-    return ok({ ok: true, message: '✔ 資料表建立／更新完成、種子資料寫入完成', counts: r.rows[0] });
+      (SELECT count(*) FROM gl_voucher)::int AS gl_voucher,
+      (SELECT count(*) FROM ao_commit)::int AS ao_commit`);
+    return ok({ ok: true, message: '✔ 資料表建立／更新完成、種子資料寫入完成', counts: r.rows[0],
+      commission: { checked: commission.checked, created: commission.created, skipped: commission.skipped.slice(0, 20) } });
   },
 };
 
