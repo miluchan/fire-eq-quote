@@ -309,6 +309,50 @@ const handlers = {
   },
 
   /**
+   * 保單批改 /api/endorse（限公司業代）
+   * GET  ?search=關鍵字            保單查詢（保單號碼／被保險人／經辦人）
+   * GET  ?policy=保單號碼          保單內容（帳款、批改紀錄、佣金、退費參數）
+   * POST { action:'quote', ipolicy1, etype, reason, effDate, delta, changes }   試算
+   * POST { action:'create', … , memo }                                         建立批改
+   * POST { action:'pay', ledgerId, payCond }                                  批加保費收費
+   * etype：E 批改加減費、N 批註、1 退保、5 註銷
+   */
+  async endorse({ method, query, body, headers }) {
+    need(method, ['GET', 'POST']);
+    const u = requireUser(headers);
+    if (u.t !== 'E') throw new HttpError(403, '保單批改限公司業代使用');
+    const pol = (v) => {
+      const s = String(v || '').trim().toUpperCase();
+      if (!/^[A-Z]{2}\d{11}$/.test(s)) throw new HttpError(400, '保單號碼格式錯誤');
+      return s;
+    };
+    if (method === 'GET') {
+      if (query.policy) return ok(await db.getPolicyForEndorse(pol(query.policy)));
+      const kw = String(query.search || '').trim().slice(0, 40);
+      if (kw.length < 2) throw new HttpError(400, '請輸入至少 2 個字');
+      return ok(await db.searchPolicies(kw));
+    }
+    if (body.action === 'pay') {
+      const payCond = String(body.payCond || '');
+      if (!['1', '2', '3'].includes(payCond)) throw new HttpError(400, '請選擇付款方式');
+      return ok(await db.payEndorse(Number(body.ledgerId), payCond));
+    }
+    const x = {
+      ipolicy1: pol(body.ipolicy1), etype: String(body.etype || ''), reason: String(body.reason || ''),
+      effDate: body.effDate ? toIsoDate(body.effDate) : null, delta: Number(body.delta || 0), memo: String(body.memo || '').slice(0, 200),
+      changes: body.changes && typeof body.changes === 'object' ? {
+        nassured: body.changes.nassured == null ? null : String(body.changes.nassured).slice(0, 120),
+        aassured: body.changes.aassured == null ? null : String(body.changes.aassured).slice(0, 50),
+        aassured_a: body.changes.aassured_a == null ? null : String(body.changes.aassured_a).slice(0, 50),
+      } : null,
+    };
+    if (body.effDate && !x.effDate) throw new HttpError(400, '日期格式錯誤（民國 7 碼）');
+    if (body.action === 'quote') return ok(await db.quoteEndorse(x));
+    if (body.action === 'create') return ok(await db.createEndorse(x, u.c));
+    throw new HttpError(400, '不支援的動作');
+  },
+
+  /**
    * 登入 /api/auth
    * GET  ?captcha=1                 機器人驗證碼（圖片＋憑證）
    * GET  ?me=1                      目前登入者（未登入 401）

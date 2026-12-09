@@ -649,8 +649,221 @@ async function backfillCommission() {
   }
 }
 
+// ═════════ 保單批改／退保／註銷 ═════════
+const E = require('./endorse');
+
+async function withTx(fn) {
+  if (!usingDb()) throw new DbError(503, '批改需要資料庫');
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    const r = await fn(client);
+    await client.query('COMMIT');
+    return r;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+const trimR = (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === 'string' ? v.trimEnd() : v]));
+
+/** 保單查詢（保單號碼／被保險人／經辦人） */
+async function searchPolicies(kw) {
+  if (!usingDb()) return [];
+  const { rows } = await getPool().query(
+    `SELECT x.*, (SELECT max(e.etype) FROM ao_endorse e WHERE e.ipolicy1 = x.ipolicy1 AND e.etype IN ('1', '5')) AS term
+       FROM (SELECT rtrim(p.ipolicy1) AS ipolicy1, max(rtrim(p.nassured)) AS nassured,
+                    min(p.dbegin) AS dbegin, max(p.dend) AS dend, min(p.dplyend) AS dplyend, max(rtrim(p.iofficer)) AS iofficer,
+                    SUM(p.mprem_nt)::bigint AS net_prem, count(*)::int AS rows
+               FROM ao_plyedr_prem p
+              WHERE p.ipolicy1 IN (SELECT ipolicy1 FROM ao_plyedr_prem WHERE ipolicy1 ILIKE $1 OR nassured ILIKE $1 OR iofficer ILIKE $1)
+              GROUP BY rtrim(p.ipolicy1)) x
+      ORDER BY x.dplyend DESC, x.ipolicy1 DESC LIMIT 50`, [`%${kw}%`]);
+  return rows.map((r) => ({ ...r, net_prem: Number(r.net_prem) }));
+}
+
+async function loadPolicy(client, ipolicy1, lock) {
+  const { rows } = await client.query(
+    `SELECT * FROM ao_plyedr_prem WHERE rtrim(ipolicy1) = $1 ORDER BY id ${lock ? 'FOR UPDATE' : ''}`, [ipolicy1]);
+  if (!rows.length) throw new DbError(404, `查無保單 ${ipolicy1}`);
+  const orig = rows.find((r) => r.ftype.trim() === 'P') || rows[0];
+  const { rows: ends } = await client.query('SELECT * FROM ao_endorse WHERE ipolicy1 = $1 ORDER BY id', [ipolicy1]);
+  const prefix = ipolicy1.slice(0, 2);
+  const { rows: shortRates } = await client.query('SELECT months, pct FROM refund_short_rate WHERE prefix = $1 ORDER BY months', [prefix]);
+  const { rows: [param] } = await client.query('SELECT * FROM refund_param WHERE prefix = $1', [prefix]);
+  const { rows: [cl] } = await client.query(
+    `SELECT count(*)::int AS n FROM ao_stl_close WHERE rtrim(ipolicy1) = $1 AND fstl = '1'`, [ipolicy1]);
+  const net = rows.reduce((t, r) => t + Number(r.mprem_nt), 0);
+  const positive = rows.filter((r) => Number(r.mprem_nt) > 0);
+  const unpaid = positive.filter((r) => r.frcvpay.trim() === 'N');
+  const paidCnt = positive.filter((r) => r.frcvpay.trim() === 'P').length;
+  const terminated = ends.find((e) => ['1', '5'].includes(e.etype.trim()));
+  return {
+    ipolicy1, prefix, orig, rows, ends, net, shortRates, param: param || {}, claims: cl.n,
+    payState: !unpaid.length ? 'paid' : !paidCnt ? 'unpaid' : 'mixed', unpaidAmt: unpaid.reduce((t, r) => t + Number(r.mprem_nt), 0),
+    terminated: terminated ? terminated.etype.trim() : null,
+  };
+}
+
+/** 保單內容：帳款（原保單＋批單）、批改紀錄、佣金、退費參數 */
+async function getPolicyForEndorse(ipolicy1) {
+  if (!usingDb()) throw new DbError(503, '批改需要資料庫');
+  const client = await getPool().connect();
+  try {
+    const p = await loadPolicy(client, ipolicy1, false);
+    const { rows: comm } = await client.query(
+      `SELECT id, ledger_id, ftype, agent_type, rtrim(iofficer) AS iofficer, rtrim(ibroker) AS ibroker, mcommit_nt, fstatus, rtrim(igroup) AS igroup
+         FROM ao_commit WHERE rtrim(ipolicy1) = $1 ORDER BY id`, [ipolicy1]).catch(() => ({ rows: [] }));
+    return {
+      ipolicy1, prefix: p.prefix, nassured: p.orig.nassured.trim(), aassured: p.orig.aassured.trim(), aassured_a: p.orig.aassured_a.trim(),
+      dbegin: p.orig.dbegin, dend: p.orig.dend, iofficer: p.orig.iofficer.trim(), ibroker: p.orig.ibroker.trim(),
+      net_prem: p.net, pay_state: p.payState, unpaid_amt: p.unpaidAmt, claims: p.claims, terminated: p.terminated,
+      rows: p.rows.map((r) => ({ id: Number(r.id), iendorse: r.iendorse.trim(), ftype: r.ftype.trim(), dplyend: r.dplyend, mprem_nt: Number(r.mprem_nt),
+        frcvpay: r.frcvpay.trim(), ipay: r.ipay.trim(), dpay: r.dpay, iacc: r.iacc.trim(), ircv_acc: r.ircv_acc.trim(), eprocess: r.eprocess.trim() })),
+      endorsements: p.ends.map((e) => ({ ...trimR(e), id: Number(e.id), delta: Number(e.delta), prem_before: Number(e.prem_before) })),
+      commissions: comm.map((c) => ({ ...trimR(c), id: Number(c.id), ledger_id: Number(c.ledger_id) })),
+      short_rates: p.shortRates.map((r) => ({ months: r.months, pct: Number(r.pct) })), param: trimR(p.param),
+    };
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * 檢查與試算（create 前也會再算一次）
+ * x: { ipolicy1, etype, reason, effDate, delta, changes, memo }
+ */
+function planEndorse(p, x) {
+  const today = taipeiToday();
+  if (p.terminated) throw new DbError(409, `保單已${E.ETYPES[p.terminated]}，不能再批改`);
+  const begin = p.orig.dbegin;
+  const end = p.orig.dend;
+  if (!begin || !end) throw new DbError(409, '保單沒有保險期間（始期／終期），無法批改');
+  const plan = { etype: x.etype, reason: x.reason || '', effDate: x.effDate || today, delta: 0, method: '', note: '', settle: '' };
+  const inPeriod = (d) => d >= begin && d <= end;
+  switch (x.etype) {
+    case 'N': {
+      const ch = {};
+      for (const k of ['nassured', 'aassured', 'aassured_a']) {
+        if (x.changes && x.changes[k] != null && String(x.changes[k]).trim() !== p.orig[k].trim()) ch[k] = { from: p.orig[k].trim(), to: String(x.changes[k]).trim() };
+      }
+      if (!Object.keys(ch).length) throw new DbError(400, '沒有變更任何資料');
+      if (ch.nassured && !ch.nassured.to) throw new DbError(400, '被保險人不可空白');
+      plan.changes = ch;
+      plan.method = 'NONE';
+      plan.note = '批註：' + Object.keys(ch).map((k) => ({ nassured: '被保險人', aassured: '通訊地址', aassured_a: '戶籍地址' }[k])).join('、');
+      return plan;
+    }
+    case 'E': {
+      const d = Number(x.delta);
+      if (!Number.isInteger(d) || d === 0) throw new DbError(400, '批改保費請輸入不為 0 的整數（加費正數、減費負數）');
+      if (!inPeriod(plan.effDate)) throw new DbError(400, '批改生效日需在保險期間內');
+      if (d < 0 && p.payState !== 'paid') throw new DbError(409, `保單還有未收保費 ${p.unpaidAmt} 元，請先收費再減費`);
+      if (p.net + d < 0) throw new DbError(400, `減費後保費不可小於 0（目前淨保費 ${p.net}）`);
+      Object.assign(plan, { delta: d, method: 'MANUAL', note: d > 0 ? `批改加費 ${d}` : `批改減費 ${-d}`, settle: d > 0 ? 'N' : 'F' });
+      return plan;
+    }
+    case '1': {
+      if (!['REQUEST', 'SCRAP', 'TRANSFER', 'INSURER'].includes(plan.reason)) throw new DbError(400, '請選退保原因');
+      if (!inPeriod(plan.effDate)) throw new DbError(400, '退保終止日需在保險期間內');
+      if (p.payState !== 'paid') throw new DbError(409, `保單還有未收保費 ${p.unpaidAmt} 元，請先收費再退保；全部未收費可改用「註銷」`);
+      const r = E.calcRefund({ prefix: p.prefix, premium: p.net, begin, end, effDate: plan.effDate, etype: '1', reason: plan.reason,
+        shortRates: p.shortRates, param: p.param });
+      Object.assign(plan, { delta: -r.refund, method: r.method, note: r.note, settle: r.refund ? 'F' : '' });
+      return plan;
+    }
+    case '5': {
+      if (!['DUP', 'VOID'].includes(plan.reason)) throw new DbError(400, '請選註銷原因');
+      if (p.claims) throw new DbError(409, `保單有 ${p.claims} 件理賠結案，不能註銷（請改用退保）`);
+      if (p.payState === 'mixed') throw new DbError(409, `保單部分已收費、部分未收費（未收 ${p.unpaidAmt} 元），請先收費再註銷`);
+      plan.effDate = begin;
+      const r = E.calcRefund({ prefix: p.prefix, premium: p.net, begin, end, effDate: begin, etype: '5', reason: plan.reason });
+      Object.assign(plan, { delta: -r.refund, method: r.method, note: r.note + (p.payState === 'unpaid' ? '（保單未收費：沖銷應收，不退費）' : ''),
+        settle: p.payState === 'unpaid' ? 'X' : (r.refund ? 'F' : '') });
+      return plan;
+    }
+    default:
+      throw new DbError(400, '請選批改種類');
+  }
+}
+
+async function quoteEndorse(x) {
+  if (!usingDb()) throw new DbError(503, '批改需要資料庫');
+  const client = await getPool().connect();
+  try {
+    const p = await loadPolicy(client, x.ipolicy1, false);
+    const plan = planEndorse(p, x);
+    return { ...plan, prem_before: p.net, prem_after: p.net + plan.delta, pay_state: p.payState };
+  } finally {
+    client.release();
+  }
+}
+
+const ftypeOf = (etype) => ({ E: 'E', 1: '1', 5: '5' }[etype]);
+
+/** 建立批改：寫批改紀錄；有保費異動時寫帳款檔批單列（＋佣金批單） */
+async function createEndorse(x, user) {
+  return withTx(async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`endorse:${x.ipolicy1}`]);
+    const p = await loadPolicy(client, x.ipolicy1, true);
+    const plan = planEndorse(p, x);
+    const today = taipeiToday();
+    const { rows: [n] } = await client.query('SELECT count(*)::int AS n FROM ao_endorse WHERE ipolicy1 = $1', [x.ipolicy1]);
+    const iendorse = `${x.ipolicy1}-${String(n.n + 1).padStart(2, '0')}`;
+    let ledgerId = null;
+    if (plan.etype === 'N') {
+      const ch = plan.changes;
+      for (const k of Object.keys(ch)) {
+        await client.query(`UPDATE ao_plyedr_prem SET ${k} = $2 WHERE rtrim(ipolicy1) = $1`, [x.ipolicy1, ch[k].to]);
+      }
+    } else if (plan.delta !== 0 || plan.settle === 'X') {
+      const o = p.orig;
+      const cols = L.LEDGER_FIELDS.map((f) => f.name);
+      const rec = Object.fromEntries(cols.map((c) => [c, o[c]]));
+      Object.assign(rec, {
+        iendorse, ftype: ftypeOf(plan.etype), dplyend: today, mprem: plan.delta, mprem_nt: plan.delta, mdiscount: 0, mdiscount_nt: 0,
+        ipay: '', dpay: null, frcvpay: plan.settle === 'X' ? 'X' : plan.delta > 0 ? 'N' : 'F', fpay_cond: '', iacc: '', dacc: null,
+        ircv_acc: '', drcv_acc: null, eprocess: `${E.ETYPES[plan.etype]}：${plan.note}`.slice(0, 60), puredplyend: o.dplyend,
+        dcancel: ['1', '5'].includes(plan.etype) ? plan.effDate : null, ireceived: 0, mpartsum: 0, mcompensation_nt: 0,
+      });
+      const { rows: [ins] } = await client.query(
+        `INSERT INTO ao_plyedr_prem (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING id`,
+        cols.map((c) => rec[c]));
+      ledgerId = ins.id;
+      if (plan.settle === 'X') {
+        // 註銷且全部未收費：原帳款與批單沖銷（不收也不退）
+        await client.query(`UPDATE ao_plyedr_prem SET frcvpay = 'X', dcancel = $2 WHERE rtrim(ipolicy1) = $1 AND frcvpay = 'N'`, [x.ipolicy1, plan.effDate]);
+      }
+      await writeCommissionSafe(client, ledgerId);
+    }
+    const { rows: [e] } = await client.query(
+      `INSERT INTO ao_endorse (iendorse, ipolicy1, etype, reason, eff_date, prem_before, delta, method, calc_note, memo, changes, ledger_id, settle, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
+      [iendorse, x.ipolicy1, plan.etype, plan.reason, plan.effDate, p.net, plan.delta, plan.method, plan.note.slice(0, 200),
+        String(x.memo || '').slice(0, 200), plan.changes ? JSON.stringify(plan.changes) : null, ledgerId, plan.settle, user || '']);
+    return { ...trimR(e), id: Number(e.id), delta: Number(e.delta), prem_after: p.net + plan.delta };
+  });
+}
+
+/** 批加保費收費（虛擬繳費，同住火繳費） */
+async function payEndorse(ledgerId, payCond) {
+  return withTx(async (client) => {
+    const { rows: [row] } = await client.query(
+      `SELECT id, ipolicy1, iendorse, nassured, mprem_nt FROM ao_plyedr_prem WHERE id = $1 AND ftype <> 'P' AND frcvpay = 'N' AND mprem_nt > 0 FOR UPDATE`, [ledgerId]);
+    if (!row) throw new DbError(409, '這筆批單不是待收費的加費');
+    const r = await receiveAndApply(client, { day: taipeiToday(), source: 'endorse-pay', refNo: row.iendorse.trim(), payer: row.nassured,
+      payCond, amount: Number(row.mprem_nt), ledgerIds: [row.id] });
+    if (!r.applied) throw new DbError(409, r.reason);
+    return { receiptNo: r.rcvNo, iendorse: row.iendorse.trim() };
+  });
+}
+
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
   issuePolicy, payPolicy, issueExternal, closeClaim, claimPayStatus, backfillCommission,
+  searchPolicies, getPolicyForEndorse, quoteEndorse, createEndorse, payEndorse,
   loginAgent, loginCustomer,
 };

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>藍天產險 保單批改</title>
+<style>
+  :root { --maroon: #7d1b17; --olive: #c6c37a; --label: #d9bcbc; --bg: #eeeceb; --line: #d4cfcc; --money: #1c2a8c; --ok: #2e7d32; --bad: #b3261e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: #1b1b1b; font: 14px/1.5 "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif; }
+  .hidden { display: none !important; }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--maroon); color: #fff; padding: 8px 16px; }
+  .brand { font-size: 18px; font-weight: 700; letter-spacing: 2px; }
+  .who { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  main { max-width: 1180px; margin: 0 auto; padding: 14px 16px 60px; }
+  h3.sec { margin: 18px 0 8px; color: var(--maroon); font-size: 16px; border-left: 4px solid var(--maroon); padding-left: 8px; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .bar label { display: inline-flex; align-items: center; gap: 6px; }
+  .hint { color: #666; font-size: 12.5px; margin: 4px 0 10px; }
+  input, select, button, textarea { font: inherit; }
+  input, select, textarea { padding: 5px 7px; border: 1px solid #aaa; border-radius: 4px; background: #fff; }
+  input.d7 { width: 90px; text-align: center; letter-spacing: 1px; }
+  button { padding: 5px 12px; border: 1px solid #999; border-radius: 4px; background: #fff; cursor: pointer; }
+  button:hover { background: #f4f1ef; }
+  button.primary { background: var(--maroon); color: #fff; border-color: var(--maroon); }
+  button.ghost { background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.6); }
+  button.small { padding: 1px 8px; font-size: 12.5px; }
+  button:disabled { opacity: .5; cursor: default; }
+  table.t { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); }
+  .t th, .t td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  .t th { background: var(--label); white-space: nowrap; }
+  .t tr.click:hover td { background: #faf6f4; cursor: pointer; }
+  .t td.n, .t th.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .mono { font-family: Consolas, "SFMono-Regular", monospace; }
+  .money { color: var(--money); }
+  .wrap { overflow-x: auto; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; margin-bottom: 12px; }
+  .kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px 16px; }
+  .kv div span { color: #777; margin-right: 6px; }
+  .tag { display: inline-block; padding: 0 7px; border-radius: 10px; font-size: 12px; white-space: nowrap; background: #eee; }
+  .tag.ok { background: #dcefdc; color: var(--ok); } .tag.warn { background: #fff3cd; color: #7a5b00; } .tag.bad { background: #f6d6d3; color: var(--bad); }
+  .types { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .types label { border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; background: #fff; cursor: pointer; }
+  .types input { margin-right: 4px; }
+  .form { display: grid; grid-template-columns: 120px 1fr; gap: 8px 12px; align-items: center; max-width: 720px; }
+  .form .r { text-align: right; color: #555; }
+  .form input:not([type=radio]):not(.d7), .form select, .form textarea { width: 100%; max-width: 460px; }
+  .result { margin-top: 12px; padding: 10px 12px; border-radius: 6px; background: #f7f3ea; border: 1px solid #e3d6b5; }
+  .result b { font-size: 17px; }
+  .err { color: var(--bad); }
+  .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #333; color: #fff; padding: 9px 18px; border-radius: 6px; z-index: 60; max-width: 90vw; }
+  .toast.err { background: var(--bad); color: #fff; }
+  .empty { color: #777; padding: 16px; text-align: center; background: #fff; border: 1px dashed var(--line); border-radius: 6px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">藍天產險　保單批改</div>
+  <div class="who"><span id="who"></span><button type="button" id="btnMenu" class="ghost">返回選單</button></div>
+</header>
+<main>
+  <div class="bar">
+    <label>保單查詢 <input id="kw" placeholder="保單號碼／被保險人／經辦人" size="28"></label>
+    <button type="button" id="btnSearch" class="primary">查詢</button>
+  </div>
+  <div id="list"></div>
+
+  <div id="policy" class="hidden">
+    <h3 class="sec">保單內容</h3>
+    <div id="summary" class="card"></div>
+    <div class="wrap" id="rows"></div>
+    <h3 class="sec">批改紀錄</h3>
+    <div id="ends"></div>
+
+    <h3 class="sec" id="actTitle">批改作業</h3>
+    <div id="act" class="card">
+      <div class="types" role="radiogroup" aria-label="批改種類">
+        <label><input type="radio" name="etype" value="E" checked>批改加減費</label>
+        <label><input type="radio" name="etype" value="N">批註（資料變更）</label>
+        <label><input type="radio" name="etype" value="1">退保</label>
+        <label><input type="radio" name="etype" value="5">註銷</label>
+      </div>
+      <div class="form">
+        <label class="r f-E f-1" for="effDate">生效／終止日</label><input id="effDate" class="d7 f-E f-1" maxlength="7" inputmode="numeric" placeholder="民國 7 碼">
+        <label class="r f-E" for="delta">批改保費</label><input id="delta" class="f-E" inputmode="numeric" placeholder="加費正數、減費負數，例 -1200">
+        <label class="r f-1" for="reason1">退保原因</label>
+        <select id="reason1" class="f-1"><option value="REQUEST">要保人申請退保</option><option value="TRANSFER">過戶</option><option value="SCRAP">報廢／繳銷牌照／失竊</option><option value="INSURER">保險公司終止</option></select>
+        <label class="r f-5" for="reason5">註銷原因</label>
+        <select id="reason5" class="f-5"><option value="DUP">重複投保</option><option value="VOID">自始無效</option></select>
+        <label class="r f-N" for="cName">被保險人</label><input id="cName" class="f-N" maxlength="120">
+        <label class="r f-N" for="cAddr">通訊地址</label><input id="cAddr" class="f-N" maxlength="50">
+        <label class="r f-N" for="cAddrA">戶籍地址</label><input id="cAddrA" class="f-N" maxlength="50">
+        <label class="r" for="memo">批改說明</label><textarea id="memo" rows="2" maxlength="200"></textarea>
+      </div>
+      <p class="hint" id="rule"></p>
+      <div class="bar"><button type="button" id="btnQuote">試算</button><button type="button" id="btnCreate" class="primary" disabled>確認批改</button></div>
+      <div id="result"></div>
+    </div>
+  </div>
+</main>
+<div id="toast" class="toast hidden" role="status"></div>
+<script src="/endorse.js"></script>
+</body>
+</html>

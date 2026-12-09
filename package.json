@@ -1,13 +1,13 @@
 {
   "name": "fire-eq-quote",
-  "version": "2.13.0",
+  "version": "2.14.0",
   "description": "住宅火災及地震基本保險 報價系統（Vercel + Neon PostgreSQL）",
   "private": true,
   "scripts": {
     "dev": "node server.js",
     "db:init": "node scripts/db-init.js",
     "db:sql": "node src/seed.js",
-    "test": "node --test test/premium.test.js test/voucher.test.js test/auth.test.js test/commission.test.js"
+    "test": "node --test test/premium.test.js test/voucher.test.js test/auth.test.js test/commission.test.js test/endorse.test.js"
   },
   "engines": {
     "node": "22.x"

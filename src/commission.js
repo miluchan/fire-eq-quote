@@ -227,6 +227,8 @@ async function writeCommission(client, ledgerId) {
   }
   const { rows: [ex] } = await client.query('SELECT id FROM ao_commit WHERE ledger_id = $1', [ledgerId]);
   if (ex) return { created: false, reason: '已建立' };
+  const t = (v) => String(v ?? '').trim();
+  if (t(l.ftype) !== 'P') return writeEndorseCommission(client, l);
   const prefix = String(l.ipolicy1).trim().slice(0, 2);
   if (!l.commit_code) return { created: false, reason: `險種 ${prefix} 未設定佣金支出科目` };
   const day = l.dplyend;
@@ -235,7 +237,6 @@ async function writeCommission(client, ledgerId) {
   if (rate.none) return { created: false, reason: `佣金率版本 ${rate.ver_no} 沒有 ${agentType === 'B' ? '保經' : '公司業代'}／${prefix} 的設定` };
   const c = calcCommission(l.mprem_nt, rate);
   const paid = String(l.frcvpay).trim() === 'P';
-  const t = (v) => String(v ?? '').trim();
   const { rows: [m] } = await client.query(
     `INSERT INTO ao_commit (ipolicy1, ipolicy2, iendorse, iofficer, ibroker, icard, insure_type, ircv, drcv, icur,
        mpremium, mcommit, mcommit_nt, dplyend, ftype, fstatus, sys_source, irelative, ledger_id, agent_type, ver_no)
@@ -251,6 +252,43 @@ async function writeCommission(client, ledgerId) {
     [t(l.ipolicy1), t(l.ipolicy2), t(l.iendorse), l.commit_code, t(l.icur) || 'NT', c.commit, c.commitNt,
       t(l.iofficer), ibroker, m.id, c.base, rate.calc, rate.calc === 'R' ? Number(rate.rate) : 0]);
   return { created: true, commitNt: c.commitNt, verNo: rate.ver_no };
+}
+
+/**
+ * 批單（批加／批減／退保／註銷）的佣金：沿用原保單的佣金設定（身分別、經辦人、經紀人、版本、佣金率），不重新查佣金率
+ * 比率：批單保費 × 原佣金率；定額：原佣金 × 批單保費 ÷ 原保費（註銷全額追回、退保依退費比例追回）
+ * 原保單沒有佣金（網投）→ 批單也沒有
+ */
+async function writeEndorseCommission(client, l) {
+  const t = (v) => String(v ?? '').trim();
+  const { rows: [o] } = await client.query(
+    `SELECT c.*, d.insure_kind, d.calc, d.pcommit FROM ao_commit c JOIN ao_commit_dtl d ON d.commit_id = c.id
+      WHERE rtrim(c.ipolicy1) = $1 AND c.ftype = 'P' ORDER BY c.id LIMIT 1`, [t(l.ipolicy1)]);
+  if (!o) return { created: false, reason: '原保單沒有佣金' };
+  const prem = Number(l.mprem_nt) || 0;
+  let commit;
+  if (o.calc === 'F') {
+    const op = Number(o.mpremium) || 0;
+    commit = op ? Math.round(((Number(o.mcommit) * prem) / op) * 10000) / 10000 : 0;
+  } else {
+    commit = Math.round(prem * Number(o.pcommit) * 10000) / 10000;
+  }
+  const commitNt = Math.round(commit);
+  const paid = t(l.frcvpay) === 'P';
+  const { rows: [m] } = await client.query(
+    `INSERT INTO ao_commit (ipolicy1, ipolicy2, iendorse, iofficer, ibroker, icard, insure_type, ircv, drcv, icur,
+       mpremium, mcommit, mcommit_nt, dplyend, ftype, fstatus, sys_source, irelative, ledger_id, agent_type, ver_no)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'E', $15, $16, $17, $18, $19, $20) RETURNING id`,
+    [t(l.ipolicy1), t(l.ipolicy2), t(l.iendorse), t(o.iofficer), t(o.ibroker), t(l.icard), t(l.insure_type),
+      paid ? t(l.ipay) : '', paid ? l.dpay : null, t(l.icur) || 'NT', prem, commit, commitNt, l.dplyend, paid ? 'R' : 'N',
+      t(l.sys_source), t(l.irelative), l.id, o.agent_type, t(o.ver_no)]);
+  await client.query(
+    `INSERT INTO ao_commit_dtl (ipolicy1, ipolicy2, iendorse, insure_kind, icur, mcommit, mcommit_nt, iofficer, ibroker,
+       commit_id, mpremium, calc, pcommit)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+    [t(l.ipolicy1), t(l.ipolicy2), t(l.iendorse), t(o.insure_kind), t(l.icur) || 'NT', commit, commitNt,
+      t(o.iofficer), t(o.ibroker), m.id, prem, o.calc, Number(o.pcommit)]);
+  return { created: true, commitNt, verNo: t(o.ver_no) };
 }
 
 /** 收費沖銷後：佣金改「已收費」（實收實付） */

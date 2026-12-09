@@ -33,6 +33,7 @@
     { title: '住火地震暨居家綜合保險報價投保', desc: '住宅火災、地震基本保險、居家綜合保險', icon: 'home', url: 'https://fire-eq-quote-sigma.vercel.app' },
     { title: '汽車險事故報案處理', desc: '事故報案與理賠進度', icon: 'alert', url: 'https://car-claim-report.vercel.app', sso: true },
     // roles：限定身份別（E 公司業代）
+    { title: '保單批改', desc: '批改加減費、批註、退保、註銷（重複投保）', icon: 'doc', url: '/endorse', roles: ['E'] },
     { title: '財會作業', desc: '傳票開立、過帳、月結、科目餘額表、子帳', icon: 'ledger', url: 'https://bsk-accounting.vercel.app', sso: true, roles: ['E'] },
   ];
   const ICONS = {
@@ -41,6 +42,7 @@
     home: '<path d="M3 11l9-7 9 7M5 10v10h14V10M10 20v-6h4v6"/>',
     alert: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>',
     ledger: '<path d="M5 3h11l3 3v15H5z"/><path d="M8 9h8M8 13h8M8 17h5"/>',
+    doc: '<path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/><path d="M9 13l2 2 4-4"/>',
   };
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
