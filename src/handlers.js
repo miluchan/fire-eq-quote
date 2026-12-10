@@ -262,6 +262,30 @@ const handlers = {
       return ok({ ok: true, ...r });
     }
 
+    // 未決賠款（理賠系統「預估確立」／註銷立案）：
+    // { type:'claim-reserve', claimNo, policyNo, description, reportDate(YYYY-MM-DD), void?, items:[{kind:'CC'|'AC', amount}] }
+    if (body.type === 'claim-reserve') {
+      const claimNo = String(body.claimNo || '').trim();
+      if (!claimNo || claimNo.length > 20) throw new HttpError(400, '缺少受理號碼 claimNo（最多 20 碼）');
+      const items = [];
+      if (!body.void) {
+        const seen = new Set();
+        for (const it of Array.isArray(body.items) ? body.items : []) {
+          const kind = String(it.kind || '');
+          if (!CLAIM_KINDS[kind]) throw new HttpError(400, `不支援的險類 ${kind}`);
+          if (seen.has(kind)) throw new HttpError(400, `險類 ${kind} 重複`);
+          seen.add(kind);
+          const amount = Math.round(Number(it.amount));
+          if (!Number.isFinite(amount) || amount < 0 || amount > 999999999) throw new HttpError(400, `${kind} 金額錯誤`);
+          items.push({ kind, amount });
+        }
+        if (!items.length) throw new HttpError(400, '缺少預估金額');
+      }
+      const rd = /^\d{4}-\d{2}-\d{2}$/.test(String(body.reportDate || '')) ? body.reportDate : null;
+      return ok(await db.setClaimReserve({ claimNo, policyNo: String(body.policyNo || '').trim().slice(0, 20),
+        description: body.description, reportDate: rd, void: Boolean(body.void), items }));
+    }
+
     // 理賠付款狀況（財會系統理賠付款）：{ type:'claim-status', iclose:['SC…', …] } → { ok, status: { SC…: {...} } }
     if (body.type === 'claim-status') {
       const list = (Array.isArray(body.iclose) ? body.iclose : []).map((x) => String(x || '').trim()).filter((x) => x && x.length <= 20);

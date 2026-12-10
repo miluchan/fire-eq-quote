@@ -108,4 +108,35 @@ function buildClaimClose(c, iclose, day) {
   return { master, details };
 }
 
-module.exports = { CLAIM_FIELDS, CLAIM_DTL_FIELDS, CLAIM_SCHEMA, CLAIM_KINDS, buildClaimClose };
+/**
+ * 未決賠款檔（已報未付，逐案估計）：理賠系統「預估確立」寫入；結案 → 已結案（0）；註銷立案 → 已註銷（0）
+ * 異動紀錄 ao_claim_reserve_log：財會依月底日期重建各案當時的預估金額（未決賠款準備）
+ */
+const RESERVE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS ao_claim_reserve (
+  iclaim       VARCHAR(20)   NOT NULL,                -- 受理號碼（理賠系統立案編號）
+  insure_kind  VARCHAR(2)    NOT NULL,                -- CC 強制險 / AC 任意險
+  ipolicy1     VARCHAR(20)   NOT NULL DEFAULT '',
+  description  VARCHAR(60)   NOT NULL DEFAULT '',
+  dreport      DATE,                                  -- 立案日
+  mest         NUMERIC(14,0) NOT NULL DEFAULT 0,      -- 目前預估金額
+  status       VARCHAR(4)    NOT NULL DEFAULT '未決',  -- 未決 / 已結案 / 已註銷
+  dupdate      DATE          NOT NULL,                -- 最後異動日
+  updated_at   TIMESTAMPTZ   NOT NULL DEFAULT now(),
+  PRIMARY KEY (iclaim, insure_kind)
+);
+CREATE TABLE IF NOT EXISTS ao_claim_reserve_log (
+  id           BIGSERIAL     PRIMARY KEY,
+  iclaim       VARCHAR(20)   NOT NULL,
+  insure_kind  VARCHAR(2)    NOT NULL,
+  dchange      DATE          NOT NULL,                -- 異動日
+  mest_before  NUMERIC(14,0) NOT NULL DEFAULT 0,
+  mest         NUMERIC(14,0) NOT NULL DEFAULT 0,      -- 異動後預估（結案、註銷為 0）
+  status       VARCHAR(4)    NOT NULL,
+  source       VARCHAR(10)   NOT NULL DEFAULT '',     -- 預估確立 / 結案 / 註銷
+  created_at   TIMESTAMPTZ   NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ao_claim_reserve_log_x1 ON ao_claim_reserve_log (iclaim, insure_kind, dchange, id);
+`;
+
+module.exports = { CLAIM_FIELDS, CLAIM_DTL_FIELDS, CLAIM_SCHEMA, RESERVE_SCHEMA, CLAIM_KINDS, buildClaimClose };

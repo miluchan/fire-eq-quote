@@ -482,6 +482,67 @@ async function claimPayStatus(icloses) {
   return out;
 }
 
+
+// ═════════ 未決賠款檔（已報未付） ═════════
+async function reserveTableReady(client) {
+  const { rows: [r] } = await client.query("SELECT to_regclass('public.ao_claim_reserve') IS NOT NULL AS ok");
+  return r.ok;
+}
+async function writeReserve(client, x, kind, amount, status, source, day) {
+  const { rows: [old] } = await client.query('SELECT * FROM ao_claim_reserve WHERE iclaim = $1 AND insure_kind = $2 FOR UPDATE', [x.claimNo, kind]);
+  const before = old ? Number(old.mest) : 0;
+  const oldStatus = old ? old.status.trim() : '';
+  if (old && before === amount && oldStatus === status) return false;
+  if (!old && amount === 0 && status === '未決') return false;
+  await client.query(
+    `INSERT INTO ao_claim_reserve (iclaim, insure_kind, ipolicy1, description, dreport, mest, status, dupdate)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (iclaim, insure_kind) DO UPDATE SET ipolicy1 = COALESCE(NULLIF($3, ''), ao_claim_reserve.ipolicy1),
+       description = COALESCE(NULLIF($4, ''), ao_claim_reserve.description), mest = $6, status = $7, dupdate = $8, updated_at = now()`,
+    [x.claimNo, kind, x.policyNo || '', String(x.description || '').slice(0, 60), x.reportDate || day, amount, status, day]);
+  await client.query(
+    `INSERT INTO ao_claim_reserve_log (iclaim, insure_kind, dchange, mest_before, mest, status, source) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [x.claimNo, kind, day, before, amount, status, source]);
+  return true;
+}
+/** 結案／註銷：該案各險類未決轉 0 */
+async function reserveSettle(client, claimNo, day, status, source) {
+  if (!(await reserveTableReady(client))) return;
+  const { rows } = await client.query(`SELECT insure_kind FROM ao_claim_reserve WHERE iclaim = $1 AND status = '未決'`, [claimNo]);
+  for (const r of rows) await writeReserve(client, { claimNo }, r.insure_kind.trim(), 0, status, source, day);
+}
+/**
+ * 預估確立（理賠系統）：x = { claimNo, policyNo, description, reportDate, void, items:[{kind, amount}] }
+ * 已結案的案件不再異動；註銷 → 各險類 0、已註銷
+ */
+async function setClaimReserve(x) {
+  if (!usingDb()) return { ok: true, changed: 0 };
+  const day = taipeiToday();
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['claim|CAR|' + x.claimNo]);
+    const { rows: [closed] } = await client.query(
+      `SELECT iclose FROM ao_stl_close WHERE sys_source = 'CAR' AND iclaim = $1 AND fstl = '1' AND iclose_type = '1'`, [x.claimNo]);
+    if (closed) { await client.query('ROLLBACK'); throw new DbError(409, `案件已結案（賠款號碼 ${closed.iclose.trim()}），不能再調整預估`); }
+    let changed = 0;
+    if (x.void) {
+      const { rows } = await client.query(`SELECT insure_kind FROM ao_claim_reserve WHERE iclaim = $1 AND status = '未決'`, [x.claimNo]);
+      for (const r of rows) if (await writeReserve(client, x, r.insure_kind.trim(), 0, '已註銷', '註銷', day)) changed += 1;
+    } else {
+      for (const it of x.items) if (await writeReserve(client, x, it.kind, it.amount, '未決', '預估確立', day)) changed += 1;
+    }
+    await client.query('COMMIT');
+    const { rows: now } = await getPool().query('SELECT insure_kind, mest, status FROM ao_claim_reserve WHERE iclaim = $1 ORDER BY insure_kind', [x.claimNo]);
+    return { ok: true, changed, reserves: now.map((r) => ({ kind: r.insure_kind.trim(), amount: Number(r.mest), status: r.status.trim() })) };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 async function closeClaim(c) {
   const day = taipeiToday();
   if (!usingDb()) {
@@ -512,6 +573,7 @@ async function closeClaim(c) {
     };
     await ins('ao_stl_close', master);
     for (const d of details) await ins('ao_stl_close_dtl', d);
+    await reserveSettle(client, c.claimNo, day, '已結案', '結案'); // 未決賠款檔轉已結案（0）
     await client.query('COMMIT');
     return { iclose, existed: false, amount: master.mstl_sum_nt, day };
   } catch (e) {
@@ -863,7 +925,7 @@ async function payEndorse(ledgerId, payCond) {
 
 module.exports = {
   exec, usingDb, loadRefData, saveQuote, getQuote, findLatest, listQuotes, deleteQuote, nextQuoteNo,
-  issuePolicy, payPolicy, issueExternal, closeClaim, claimPayStatus, backfillCommission,
+  issuePolicy, payPolicy, issueExternal, closeClaim, setClaimReserve, claimPayStatus, backfillCommission,
   searchPolicies, getPolicyForEndorse, quoteEndorse, createEndorse, payEndorse,
   loginAgent, loginCustomer,
 };
